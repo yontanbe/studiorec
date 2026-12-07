@@ -4,77 +4,87 @@ import AppKit
 @main
 struct StudioRecApp: App {
     @StateObject private var recorder = Recorder()
-    @State private var processing = false
-    @State private var layout = "loom"
-    @State private var language = "he"
+    @StateObject private var library = Library()
+    @StateObject private var engine = EngineRunner()
 
     var body: some Scene {
-        MenuBarExtra("StudioRec", systemImage: recorder.isRecording ? "record.circle.fill" : "record.circle") {
-            VStack(alignment: .leading, spacing: 8) {
-                Text(recorder.status).font(.headline)
-
-                Button(recorder.isRecording ? "עצור הקלטה" : "התחל הקלטה") {
-                    Task {
-                        if recorder.isRecording { await recorder.stop() }
-                        else {
-                            await recorder.requestPermissions()
-                            await recorder.start()
-                        }
-                    }
-                }
-
-                Toggle("מצלמה", isOn: $recorder.recordCamera)
-                Toggle("סאונד מערכת", isOn: $recorder.recordSystemAudio)
-
-                Divider()
-                Picker("פריסה", selection: $layout) {
-                    Text("בועת מצלמה (לום)").tag("loom")
-                    Text("פודקאסט").tag("podcast")
-                    Text("מפוצל").tag("split")
-                }
-                Picker("שפה", selection: $language) {
-                    Text("עברית").tag("he")
-                    Text("English").tag("en")
-                }
-
-                Button(processing ? "מעבד" : "עבד את ההקלטה האחרונה") {
-                    guard let dir = recorder.lastSessionURL else { return }
-                    processing = true
-                    Task.detached {
-                        Engine.run(session: dir, layout: layout, language: language)
-                        await MainActor.run { processing = false }
-                    }
-                }
-                .disabled(recorder.lastSessionURL == nil || processing)
-
-                Button("פתח תיקיית הקלטות") {
-                    let movies = FileManager.default.urls(for: .moviesDirectory, in: .userDomainMask)[0]
-                    NSWorkspace.shared.open(movies.appendingPathComponent("StudioRec"))
-                }
-                Divider()
-                Button("יציאה") { NSApplication.shared.terminate(nil) }
-            }
-            .padding(12)
-            .frame(width: 260)
+        Window("StudioRec", id: "main") {
+            ContentView()
+                .environmentObject(recorder)
+                .environmentObject(library)
+                .environmentObject(engine)
+                .environment(\.layoutDirection, .rightToLeft)
+                .preferredColorScheme(.dark)
+                .tint(.red)
+                .frame(minWidth: 1180, minHeight: 700)
         }
-        .menuBarExtraStyle(.window)
+        .windowStyle(.hiddenTitleBar)
+
+        MenuBarExtra {
+            MenuContent().environmentObject(recorder)
+        } label: {
+            Image(systemName: recorder.isRecording ? "record.circle.fill" : "record.circle")
+        }
     }
 }
 
-enum Engine {
-    /// מריץ את מנוע הפייתון על תיקיית ההקלטה.
-    static func run(session: URL, layout: String, language: String) {
-        let home = FileManager.default.homeDirectoryForCurrentUser
-        let root = home.appendingPathComponent(".studiorec")
-        let py = root.appendingPathComponent("venv/bin/python3")
-        let script = root.appendingPathComponent("engine/studiorec_engine.py")
-        let p = Process()
-        p.executableURL = py
-        p.arguments = [script.path, "all", session.path, "--layout", layout, "--lang", language]
-        var env = ProcessInfo.processInfo.environment
-        env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:" + (env["PATH"] ?? "")
-        p.environment = env
-        try? p.run()
-        p.waitUntilExit()
+struct MenuContent: View {
+    @EnvironmentObject var recorder: Recorder
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some View {
+        Button(recorder.isRecording ? "עצור הקלטה  \(timeString(recorder.elapsed))" : "התחל הקלטה") {
+            Task {
+                if recorder.isRecording { await recorder.stop() } else { await recorder.start() }
+            }
+        }
+        Button("פתח את StudioRec") {
+            openWindow(id: "main")
+            NSApp.activate(ignoringOtherApps: true)
+        }
+        Divider()
+        Button("יציאה") { NSApp.terminate(nil) }
+    }
+}
+
+struct ContentView: View {
+    @EnvironmentObject var library: Library
+    @EnvironmentObject var recorder: Recorder
+    @EnvironmentObject var engine: EngineRunner
+    @State private var selection: String? = "record"
+
+    var body: some View {
+        NavigationSplitView {
+            List(selection: $selection) {
+                Label("הקלטה חדשה", systemImage: "record.circle").tag("record")
+                Section("הקלטות") {
+                    ForEach(library.sessions) { s in
+                        Label(s.title, systemImage: s.has("final.mp4") ? "checkmark.seal.fill" : "film")
+                            .tag(s.id)
+                    }
+                }
+            }
+            .navigationSplitViewColumnWidth(min: 200, ideal: 230)
+            .safeAreaInset(edge: .bottom) {
+                if !engine.isInstalled {
+                    Text("מנוע העיבוד לא מותקן. הרץ install.sh")
+                        .font(.caption)
+                        .padding(8)
+                        .frame(maxWidth: .infinity)
+                        .background(.orange.opacity(0.25))
+                }
+            }
+        } detail: {
+            if let sel = selection, sel != "record", let s = library.sessions.first(where: { $0.id == sel }) {
+                EditorView(session: s).id(s.id)
+            } else {
+                RecordView()
+            }
+        }
+        .onAppear { library.reload() }
+        .onChange(of: recorder.lastSessionURL) { _, url in
+            library.reload()
+            if let url { selection = url.path }
+        }
     }
 }

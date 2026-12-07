@@ -23,7 +23,6 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <key>CFBundleVersion</key><string>1</string>
   <key>CFBundleShortVersionString</key><string>0.1.0</string>
   <key>LSMinimumSystemVersion</key><string>15.0</string>
-  <key>LSUIElement</key><true/>
   <key>NSCameraUsageDescription</key><string>StudioRec מקליט את המצלמה</string>
   <key>NSMicrophoneUsageDescription</key><string>StudioRec מקליט את המיקרופון</string>
   <key>NSScreenCaptureUsageDescription</key><string>StudioRec מקליט את המסך</string>
