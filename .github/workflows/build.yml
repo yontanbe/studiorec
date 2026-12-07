@@ -17,9 +17,10 @@ jobs:
         run: ./scripts/build_app.sh
       - name: Engine smoke test
         run: |
-          brew install ffmpeg
+          brew install ffmpeg-full
           python3 -m py_compile engine/studiorec_engine.py
           mkdir -p /tmp/s && cd /tmp/s
+          export PATH=$(brew --prefix ffmpeg-full)/bin:$PATH
           ffmpeg -loglevel error -y -f lavfi -i testsrc=size=1920x1080:rate=30:duration=6 -c:v libx264 screen.mov
           ffmpeg -loglevel error -y -f lavfi -i smptebars=size=1280x720:rate=30:duration=6 -c:v libx264 camera.mov
           ffmpeg -loglevel error -y -f lavfi -i "sine=f=300:d=6" -ar 48000 -c:a pcm_s24le mic.wav
@@ -27,10 +28,14 @@ jobs:
           python3 $GITHUB_WORKSPACE/engine/studiorec_engine.py enhance /tmp/s
           python3 $GITHUB_WORKSPACE/engine/studiorec_engine.py render /tmp/s
           ls -la /tmp/s
+          ffprobe -v error -show_entries stream=codec_name,width,height:format=duration -of csv=p=0 /tmp/s/final.mp4
+          cp /tmp/s/final.mp4 build/smoke-test.mp4 || true
       - name: Package
         run: |
           cd build && ditto -c -k --keepParent StudioRec.app StudioRec-mac.zip
       - uses: actions/upload-artifact@v4
         with:
           name: StudioRec-mac
-          path: build/StudioRec-mac.zip
+          path: |
+            build/StudioRec-mac.zip
+            build/smoke-test.mp4

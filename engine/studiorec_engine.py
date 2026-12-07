@@ -19,6 +19,15 @@ from pathlib import Path
 
 ROOT = Path.home() / ".studiorec"
 os.environ["PATH"] = f"{ROOT / 'venv' / 'bin'}:/opt/homebrew/bin:/usr/local/bin:" + os.environ.get("PATH", "")
+def _pick_ffmpeg():
+    """ffmpeg-full includes libass (burned captions); plain Homebrew ffmpeg no longer does."""
+    for d in ("/opt/homebrew/opt/ffmpeg-full/bin", "/usr/local/opt/ffmpeg-full/bin"):
+        if os.path.exists(os.path.join(d, "ffmpeg")):
+            return os.path.join(d, "ffmpeg"), os.path.join(d, "ffprobe")
+    return "ffmpeg", "ffprobe"
+
+
+FFMPEG, FFPROBE = _pick_ffmpeg()
 MODELS = {"he": ROOT / "models" / "ggml-ivrit-turbo.bin", "en": ROOT / "models" / "ggml-large-v3-turbo.bin"}
 
 DEFAULT_EDIT = {
@@ -60,7 +69,7 @@ def run(cmd, cwd=None):
 
 
 def ff(*args, cwd=None):
-    run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", *args], cwd=cwd)
+    run([FFMPEG, "-hide_banner", "-loglevel", "error", "-y", *args], cwd=cwd)
 
 
 def have(tool):
@@ -77,12 +86,12 @@ def load_edit(s: Path) -> dict:
 
 def duration_of(path: Path) -> float:
     out = subprocess.check_output(
-        ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(path)])
+        [FFPROBE, "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(path)])
     return float(out.decode().strip())
 
 
 def video_codec_args():
-    enc = subprocess.run(["ffmpeg", "-hide_banner", "-encoders"], capture_output=True, text=True).stdout
+    enc = subprocess.run([FFMPEG, "-hide_banner", "-encoders"], capture_output=True, text=True).stdout
     if "h264_videotoolbox" in enc and sys.platform == "darwin":
         return ["-c:v", "h264_videotoolbox", "-b:v", "14M", "-maxrate", "20M", "-pix_fmt", "yuv420p"]
     return ["-c:v", "libx264", "-preset", "medium", "-crf", "17", "-pix_fmt", "yuv420p"]
@@ -164,7 +173,7 @@ def transcribe(s: Path, lang: str):
 
 def find_silences(audio: Path, noise_db=-38, min_len=1.0):
     p = subprocess.run(
-        ["ffmpeg", "-hide_banner", "-i", str(audio), "-af", f"silencedetect=noise={noise_db}dB:d={min_len}",
+        [FFMPEG, "-hide_banner", "-i", str(audio), "-af", f"silencedetect=noise={noise_db}dB:d={min_len}",
          "-f", "null", "-"], capture_output=True, text=True)
     starts, ends = [], []
     for line in p.stderr.splitlines():
@@ -270,7 +279,10 @@ def render(s: Path, edit: dict):
     inputs += ["-i", audio]
 
     segs_file = s / "segments.json"
-    if edit.get("captions") and segs_file.exists():
+    has_ass = "subtitles" in subprocess.run([FFMPEG, "-hide_banner", "-filters"], capture_output=True, text=True).stdout
+    if edit.get("captions") and segs_file.exists() and not has_ass:
+        log("אזהרה: ה ffmpeg המותקן בלי libass, מייצא בלי כתוביות. הרץ: brew install ffmpeg-full")
+    if edit.get("captions") and segs_file.exists() and has_ass:
         segs = json.loads(segs_file.read_text(encoding="utf-8"))
         write_srt(segs, s / "transcript.srt")
         fs, mv = (17, 40) if layout == "split" else (22, 20)

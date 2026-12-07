@@ -17,7 +17,7 @@ if ! command -v brew >/dev/null 2>&1; then
 fi
 
 echo "2/6 התקנת ffmpeg ו whisper.cpp"
-brew install ffmpeg whisper-cpp python@3.12 || true
+brew install ffmpeg-full whisper-cpp python@3.12 || true
 
 echo "3/6 סביבת פייתון וניקוי רעשים (DeepFilterNet)"
 mkdir -p "$ROOT/models"
