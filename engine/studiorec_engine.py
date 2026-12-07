@@ -11,6 +11,7 @@ Settings come from edit.json written by the app editor.
 """
 import argparse
 import json
+import re
 import os
 import shutil
 import subprocess
@@ -34,6 +35,9 @@ DEFAULT_EDIT = {
     "layout": "loom", "lang": "he", "captions": True, "caption_style": "graffiti",
     "remove_silence": True, "enhance": True, "cam_x": 0.86, "cam_y": 0.78, "cam_size": 0.26,
     "trim_start": 0.0, "trim_end": None, "cuts": [], "intro": None, "outro": None,
+    "voice_commands": True, "claude_auto": False,
+    "logo": None, "logo_pos": "tr", "logo_size": 0.12, "logo_opacity": 0.85,
+    "background": "none", "background_image": None,
 }
 
 # שרשרת סאונד אולפן
@@ -42,6 +46,7 @@ STUDIO_CHAIN = [
     "equalizer=f=250:t=q:w=1.2:g=-2.5",       # פחות עכירות בוקסית
     "equalizer=f=3200:t=q:w=1:g=2.5",         # נוכחות ובהירות
     "equalizer=f=11000:t=h:w=0.7:g=2",        # אוויר
+    "agate=threshold=0.012:ratio=1.8:attack=8:release=250:range=0.35",  # מנמיך רעש רקע בין משפטים
     "deesser=i=0.45",                         # ס' חדות
     "acompressor=threshold=-21dB:ratio=3.5:attack=8:release=150:makeup=3",
     "loudnorm=I=-16:TP=-1.5:LRA=8",          # עוצמה סטנדרטית לרשתות וליוטיוב
@@ -82,6 +87,25 @@ def load_edit(s: Path) -> dict:
     if f.exists():
         d.update(json.loads(f.read_text(encoding="utf-8")))
     return d
+
+
+def save_edit(s: Path, edit: dict):
+    (s / "edit.json").write_text(json.dumps(edit, ensure_ascii=False, indent=2, sort_keys=True), encoding="utf-8")
+
+
+def load_segments(s: Path):
+    f = s / "segments.json"
+    return json.loads(f.read_text(encoding="utf-8")) if f.exists() else []
+
+
+def load_markers(s: Path):
+    f = s / "session.json"
+    if not f.exists():
+        return []
+    try:
+        return json.loads(f.read_text(encoding="utf-8")).get("markers", []) or []
+    except Exception:
+        return []
 
 
 def duration_of(path: Path) -> float:
@@ -169,9 +193,142 @@ def transcribe(s: Path, lang: str):
     log(f"מוכן: {len(segs)} קטעי תמלול")
 
 
+# ---------------- הכנה ----------------
+
+def prepare(s: Path):
+    """מחבר חלקים של הקלטה עם השהיות, ובפעם הראשונה חותך את השקט בהתחלה ובסוף."""
+    log("STEP הכנה")
+    for kind, ext in (("screen", "mov"), ("camera", "mov"), ("mic", "wav")):
+        base = s / f"{kind}.{ext}"
+        parts = sorted(s.glob(f"{kind}_[0-9][0-9][0-9].{ext}"))
+        if base.exists() or not parts:
+            continue
+        if len(parts) == 1:
+            parts[0].rename(base)
+            continue
+        lst = s / f"_{kind}_list.txt"
+        lst.write_text("".join(f"file '{p.name}'\n" for p in parts))
+        ff("-f", "concat", "-safe", "0", "-i", lst.name, "-c", "copy", base.name, cwd=s)
+        lst.unlink()
+        log(f"חיברתי {len(parts)} חלקים של {kind}")
+    if not (s / "edit.json").exists():
+        e = dict(DEFAULT_EDIT)
+        if os.environ.get("STUDIOREC_UI_LANG") == "en":
+            e["lang"] = "en"
+        mic = s / "mic.wav"
+        if mic.exists():
+            dur = duration_of(mic)
+            sil = find_silences(mic, min_len=0.6)
+            if sil and sil[0][0] < 0.15:
+                e["trim_start"] = round(max(0.0, sil[0][1] - 0.25), 2)
+            if sil and sil[-1][1] >= dur - 0.15 and sil[-1][0] > e["trim_start"] + 1:
+                e["trim_end"] = round(min(dur, sil[-1][0] + 0.4), 2)
+            log(f"שקט בהתחלה נחתך: {e['trim_start']} שניות")
+        save_edit(s, e)
+
+
+# ---------------- פקודות מחיקה ----------------
+
+VOICE_CMDS = ["קלוד מחק", "קלוד תמחק", "קלאוד מחק", "קלאוד תמחק", "קלוד תוריד", "מחק את זה", "תמחק את זה",
+              "תמחק את המשפט", "מחק את המשפט", "מחק מחק", "claude delete", "claude cut", "cloud delete",
+              "delete that", "cut that"]
+
+
+def norm(t: str) -> str:
+    return " ".join(re.sub(r"[^\w\s]", " ", t.lower()).split())
+
+
+NORM_CMDS = [norm(c) for c in VOICE_CMDS]
+
+
+def apply_auto_cuts(s: Path, edit: dict):
+    """פקודות קוליות (קלוד מחק) וכפתור המספריים בפאנל: מוחקים את הפקודה ואת המשפט שלפניה."""
+    log("STEP פקודות מחיקה")
+    segs = load_segments(s)
+    cuts = [c for c in edit.get("cuts", []) if c.get("source") not in ("voice", "marker")]
+    n_voice = n_marker = 0
+    if edit.get("voice_commands", True):
+        for i, sg in enumerate(segs):
+            if any(cmd in norm(sg["text"]) for cmd in NORM_CMDS):
+                start = segs[i - 1]["start"] if i > 0 else sg["start"]
+                cuts.append({"start": start, "end": sg["end"], "source": "voice"})
+                n_voice += 1
+    for m in load_markers(s):
+        if m.get("type") != "cut_prev":
+            continue
+        t = float(m["time"])
+        before = [sg for sg in segs if sg["start"] < t - 0.2]
+        start = before[-1]["start"] if before else max(0.0, t - 4.0)
+        cuts.append({"start": start, "end": t + 0.2, "source": "marker"})
+        n_marker += 1
+    cuts.sort(key=lambda c: c["start"])
+    edit["cuts"] = cuts
+    save_edit(s, edit)
+    log(f"פקודות קוליות: {n_voice}, סימונים מהפאנל: {n_marker}")
+
+
+# ---------------- עריכה עם Claude Code ----------------
+
+CLAUDE_AUTO_TASK = ("Clean this recording like a professional editor: remove false starts and repeated takes "
+                    "(keep the last complete take), stumbles, segments that are only filler words, and chatter "
+                    "before the real start or after the real end. Do not remove real content.")
+
+
+def find_claude():
+    home = Path.home()
+    for c in (shutil.which("claude"), home / ".local/bin/claude", home / ".claude/local/claude",
+              Path("/opt/homebrew/bin/claude"), Path("/usr/local/bin/claude")):
+        if c and Path(c).exists():
+            return str(c)
+    return None
+
+
+def claude_edit(s: Path, edit: dict, instruction: str, auto: bool):
+    log("STEP עריכה עם Claude")
+    segs = load_segments(s)
+    if not segs:
+        raise SystemExit("צריך תמלול לפני עריכה עם Claude")
+    cli = find_claude()
+    if not cli:
+        raise SystemExit("Claude Code לא נמצא במחשב. התקן: npm install -g @anthropic-ai/claude-code")
+    lines = "\n".join(f'{i}\t{sg["start"]:.1f}-{sg["end"]:.1f}\t{sg["text"]}' for i, sg in enumerate(segs))
+    lang = "Hebrew" if edit.get("lang") == "he" else "English"
+    task = CLAUDE_AUTO_TASK if auto else instruction.strip()
+    prompt = f"""You are a professional video editor. This is the transcript of a {lang} talking-head recording,
+one segment per line: index, seconds, text.
+
+{lines}
+
+Task: {task}
+
+Rules: you can only remove whole segments, by index. Remove only what the task asks for. If a sentence was said
+twice, keep the last complete take. Reply with ONLY a JSON object and nothing else:
+{{"remove": [list of indices], "notes": "one short sentence in {lang} describing what you removed"}}"""
+    log("שולח ל Claude Code...")
+    p = subprocess.run([cli, "-p", "--output-format", "text"], input=prompt, capture_output=True, text=True, timeout=900)
+    if p.returncode != 0:
+        raise SystemExit(f"Claude Code נכשל: {p.stderr.strip()[:400]}")
+    m = re.search(r"\{.*\}", p.stdout, re.S)
+    if not m:
+        raise SystemExit("לא קיבלתי JSON מ Claude: " + p.stdout.strip()[:300])
+    data = json.loads(m.group(0))
+    remove = sorted({int(i) for i in data.get("remove", []) if str(i).lstrip("-").isdigit() and 0 <= int(i) < len(segs)})
+    src = "claude-auto" if auto else "claude"
+    cuts = [c for c in edit.get("cuts", []) if not (auto and c.get("source") == "claude-auto")]
+    cuts += [{"start": segs[i]["start"], "end": segs[i]["end"], "source": src} for i in remove]
+    cuts.sort(key=lambda c: c["start"])
+    edit["cuts"] = cuts
+    save_edit(s, edit)
+    notes = data.get("notes", "")
+    with open(s / "claude_notes.txt", "a", encoding="utf-8") as f:
+        f.write(f"[{task}]\n{notes}\nremoved: {remove}\n\n")
+    log(f"Claude הסיר {len(remove)} קטעים. {notes}")
+
+
 # ---------------- עריכה ----------------
 
 def find_silences(audio: Path, noise_db=-38, min_len=1.0):
+    """Returns (start, end) pairs, including a silence that runs to the end of the file."""
     p = subprocess.run(
         [FFMPEG, "-hide_banner", "-i", str(audio), "-af", f"silencedetect=noise={noise_db}dB:d={min_len}",
          "-f", "null", "-"], capture_output=True, text=True)
@@ -181,6 +338,8 @@ def find_silences(audio: Path, noise_db=-38, min_len=1.0):
             starts.append(float(line.split("silence_start:")[1].strip()))
         elif "silence_end:" in line:
             ends.append(float(line.split("silence_end:")[1].split("|")[0].strip()))
+    if len(starts) > len(ends):
+        ends.append(duration_of(audio))
     return list(zip(starts, ends))
 
 
@@ -231,6 +390,8 @@ def make_masks(s: Path, d: int):
 
 def build_video(s: Path, edit: dict, W: int, H: int):
     screen, cam = s / "screen.mov", s / "camera.mov"
+    if edit.get("background", "none") != "none" and (s / "camera_bg.mov").exists():
+        cam = s / "camera_bg.mov"
     has_screen, has_cam = screen.exists(), cam.exists()
     layout = edit["layout"]
     bg = f"scale={W}:{H}:force_original_aspect_ratio=decrease,pad={W}:{H}:(ow-iw)/2:(oh-ih)/2:color=0x101014,setsar=1,fps=30"
@@ -262,6 +423,11 @@ def build_video(s: Path, edit: dict, W: int, H: int):
         fc += [f"[{si}:v]scale={W}:{h2}:force_original_aspect_ratio=decrease,pad={W}:{h2}:(ow-iw)/2:(oh-ih)/2:color=0x101014,setsar=1,fps=30[top]",
                f"[{ci}:v]scale={W}:{h2}:force_original_aspect_ratio=increase,crop={W}:{h2},setsar=1,fps=30[bot]",
                "[top][bot]vstack[v]"]
+    elif layout == "side" and has_cam:
+        w2 = W // 2
+        fc += [f"[{si}:v]scale={w2}:{H}:force_original_aspect_ratio=decrease,pad={w2}:{H}:(ow-iw)/2:(oh-ih)/2:color=0x101014,setsar=1,fps=30[l]",
+               f"[{ci}:v]scale={w2}:{H}:force_original_aspect_ratio=increase,crop={w2}:{H},setsar=1,fps=30[r]",
+               "[l][r]hstack[v]"]
     else:
         fc += [f"[{si}:v]{bg}[v]"]
     return inputs, fc
@@ -275,6 +441,18 @@ def render(s: Path, edit: dict):
     dur = duration_of(audio)
 
     inputs, fc = build_video(s, edit, W, H)
+    vlabel = "v"
+    logo = edit.get("logo")
+    if logo and Path(logo).exists():
+        li = sum(1 for x in inputs if x == "-i")
+        inputs += ["-i", logo]
+        lh = even(float(edit.get("logo_size", 0.12)) * H)
+        m = int(0.035 * H)
+        pos = {"tl": (f"{m}", f"{m}"), "tr": (f"W-w-{m}", f"{m}"),
+               "bl": (f"{m}", f"H-h-{m}"), "br": (f"W-w-{m}", f"H-h-{m}")}.get(edit.get("logo_pos", "tr"))
+        fc += [f"[{li}:v]format=rgba,scale=-2:{lh},colorchannelmixer=aa={float(edit.get('logo_opacity', 0.85)):.2f}[lg]",
+               f"[v][lg]overlay={pos[0]}:{pos[1]}[vl]"]
+        vlabel = "vl"
     a_idx = sum(1 for x in inputs if x == "-i")
     inputs += ["-i", audio]
 
@@ -284,12 +462,14 @@ def render(s: Path, edit: dict):
         log("אזהרה: ה ffmpeg המותקן בלי libass, מייצא בלי כתוביות. הרץ: brew install ffmpeg-full")
     if edit.get("captions") and segs_file.exists() and has_ass:
         segs = json.loads(segs_file.read_text(encoding="utf-8"))
+        cut_ranges = [(float(c["start"]), float(c["end"])) for c in edit.get("cuts", [])]
+        segs = [sg for sg in segs if not any(a <= sg["start"] + 0.05 and b >= sg["end"] - 0.05 for a, b in cut_ranges)]
         write_srt(segs, s / "transcript.srt")
         fs, mv = (17, 40) if layout == "split" else (22, 20)
         style = CAPTION_STYLES.get(edit.get("caption_style"), CAPTION_STYLES["graffiti"]).format(fs=fs, mv=mv)
-        fc.append(f"[v]subtitles=transcript.srt:force_style='{style}'[vout]")
+        fc.append(f"[{vlabel}]subtitles=transcript.srt:force_style='{style}'[vout]")
     else:
-        fc.append("[v]null[vout]")
+        fc.append(f"[{vlabel}]null[vout]")
 
     body = s / "_body.mp4"
     vc = video_codec_args()
@@ -342,10 +522,12 @@ def render(s: Path, edit: dict):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=["enhance", "transcribe", "render", "all"])
+    ap.add_argument("cmd", choices=["prepare", "enhance", "transcribe", "autocut", "claude", "render", "all"])
     ap.add_argument("session")
     ap.add_argument("--layout", choices=["loom", "podcast", "split"])
     ap.add_argument("--lang", choices=["he", "en"])
+    ap.add_argument("--instruction", default="")
+    ap.add_argument("--auto", action="store_true")
     a = ap.parse_args()
     s = Path(a.session).expanduser().resolve()
     edit = load_edit(s)
@@ -354,13 +536,23 @@ def main():
     if a.lang:
         edit["lang"] = a.lang
 
+    if a.cmd in ("prepare", "all") or (s / "screen_001.mov").exists() or (s / "mic_001.wav").exists():
+        prepare(s)
+        edit = load_edit(s)
     if a.cmd == "enhance" or (a.cmd == "all" and edit.get("enhance")):
         enhance(s)
-    if a.cmd == "transcribe" or (a.cmd == "all" and edit.get("captions") and not (s / "segments.json").exists()):
+    if a.cmd == "transcribe" or (a.cmd == "all" and edit.get("captions", True) and not (s / "segments.json").exists()):
         transcribe(s, edit["lang"])
+        edit = load_edit(s)
+        apply_auto_cuts(s, edit)
+    if a.cmd == "autocut" or (a.cmd == "all" and (s / "segments.json").exists()):
+        apply_auto_cuts(s, load_edit(s))
+    if a.cmd == "claude":
+        claude_edit(s, load_edit(s), a.instruction, auto=a.auto or not a.instruction.strip())
+    if a.cmd == "all" and edit.get("claude_auto") and (s / "segments.json").exists():
+        claude_edit(s, load_edit(s), "", auto=True)
     if a.cmd in ("render", "all"):
-        render(s, edit)
-
+        render(s, load_edit(s))
 
 if __name__ == "__main__":
     main()
