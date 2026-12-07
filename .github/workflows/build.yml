@@ -29,7 +29,7 @@ jobs:
           python3 $GITHUB_WORKSPACE/engine/studiorec_engine.py render /tmp/s
           ls -la /tmp/s
           ffprobe -v error -show_entries stream=codec_name,width,height:format=duration -of csv=p=0 /tmp/s/final.mp4
-          cp /tmp/s/final.mp4 build/smoke-test.mp4 || true
+          cp /tmp/s/final.mp4 $GITHUB_WORKSPACE/build/smoke-test.mp4 || true
       - name: Package
         run: |
           cd build && ditto -c -k --keepParent StudioRec.app StudioRec-mac.zip
