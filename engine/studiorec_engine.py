@@ -29,6 +29,20 @@ def _pick_ffmpeg():
 
 
 FFMPEG, FFPROBE = _pick_ffmpeg()
+
+
+def _ffmpeg_major():
+    try:
+        out = subprocess.run([FFMPEG, "-version"], capture_output=True, text=True).stdout
+        m = re.search(r"ffmpeg version n?(\d+)", out)
+        return int(m.group(1)) if m else 0
+    except Exception:
+        return 0
+
+
+def filter_script_args(path):
+    """ffmpeg 7+ reads a filter graph from a file with -/filter_complex; older versions use -filter_complex_script."""
+    return ["-/filter_complex", str(path)] if _ffmpeg_major() >= 7 else ["-filter_complex_script", str(path)]
 MODELS = {"he": ROOT / "models" / "ggml-ivrit-turbo.bin", "en": ROOT / "models" / "ggml-large-v3-turbo.bin"}
 
 DEFAULT_EDIT = {
@@ -486,7 +500,7 @@ def render(s: Path, edit: dict):
         script = s / "_cut.txt"
         script.write_text(";".join(parts) + f";{cat}concat=n={len(keep)}:v=1:a=1[v][a]")
         cut = s / "_cut.mp4"
-        ff("-i", body, "-filter_complex_script", script, "-map", "[v]", "-map", "[a]",
+        ff("-i", body, *filter_script_args(script), "-map", "[v]", "-map", "[a]",
            *vc, "-c:a", "aac", "-b:a", "256k", cut)
         body.unlink()
         script.unlink()
