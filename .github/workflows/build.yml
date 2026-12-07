@@ -3,6 +3,8 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+permissions:
+  contents: write
 jobs:
   build:
     runs-on: macos-latest
@@ -39,3 +41,11 @@ jobs:
           path: |
             build/StudioRec-mac.zip
             build/smoke-test.mp4
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete latest -y --cleanup-tag || true
+          gh release create latest build/StudioRec-mac.zip build/smoke-test.mp4 \
+            --title "StudioRec (latest build)" \
+            --notes "Built automatically on macOS from commit ${{ github.sha }}. Unzip, move StudioRec.app to Applications, run install.sh from the repo for the processing engine."
