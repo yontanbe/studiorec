@@ -1,0 +1,36 @@
+name: build-mac
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: |
+          sw_vers
+          xcodebuild -version
+          swift --version
+      - name: Build app
+        run: ./scripts/build_app.sh
+      - name: Engine smoke test
+        run: |
+          brew install ffmpeg
+          python3 -m py_compile engine/studiorec_engine.py
+          mkdir -p /tmp/s && cd /tmp/s
+          ffmpeg -loglevel error -y -f lavfi -i testsrc=size=1920x1080:rate=30:duration=6 -c:v libx264 screen.mov
+          ffmpeg -loglevel error -y -f lavfi -i smptebars=size=1280x720:rate=30:duration=6 -c:v libx264 camera.mov
+          ffmpeg -loglevel error -y -f lavfi -i "sine=f=300:d=6" -ar 48000 -c:a pcm_s24le mic.wav
+          echo '[{"start":0,"end":2,"text":"שלום עולם"}]' > segments.json
+          python3 $GITHUB_WORKSPACE/engine/studiorec_engine.py enhance /tmp/s
+          python3 $GITHUB_WORKSPACE/engine/studiorec_engine.py render /tmp/s
+          ls -la /tmp/s
+      - name: Package
+        run: |
+          cd build && ditto -c -k --keepParent StudioRec.app StudioRec-mac.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: StudioRec-mac
+          path: build/StudioRec-mac.zip
