@@ -2,6 +2,13 @@
 
 הקלטת מסך, מצגת, מצלמה ומיקרופון על המק, בסגנון ריברסייד ולום. סאונד פודקאסט של אולפן, תמלול בעברית ובאנגלית, כתוביות צרובות ועריכה עם Claude Code. הכל רץ מקומית.
 
+## Guides and website
+
+- Website and demo: https://yontanbe.github.io/studiorec/
+- Full guide in English: https://jonathanai.io/blog/studiorec-mac-screen-recorder
+- מדריך מלא בעברית: https://theailazyleader.com/he/blog/studiorec-mac-screen-recorder-guide-hebrew
+- More free tools: https://github.com/yontanbe/free-tools
+
 ## התקנה
 
 ```

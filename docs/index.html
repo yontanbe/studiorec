@@ -1,0 +1,196 @@
+<!DOCTYPE html>
+<html lang="he" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>StudioRec · מקליט מסך ומצלמה חינמי למק</title>
+<meta name="description" content="StudioRec: free local Mac recorder for screen, camera and mic. Studio sound, Hebrew and English transcription, burned-in captions and editing with Claude Code.">
+<meta property="og:title" content="StudioRec · free Mac recorder with studio sound and Hebrew captions">
+<meta property="og:description" content="Screen, camera and mic in separate files. Studio sound, Hebrew captions, edit with Claude Code. Everything stays on your Mac.">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Heebo:wght@400;500;700;900&family=IBM+Plex+Mono:wght@400;500;700&display=swap" rel="stylesheet">
+<style>
+  :root { --bg:#07060a; --ink:#f4f1ea; --mut:#9a968e; --line:#201e25; --card:#0f0d13; --rec:#ff3b4e; --glow:#ff8a3d; --ok:#3ef08a }
+  * { box-sizing:border-box } html { scroll-behavior:smooth }
+  body { margin:0; background:var(--bg); color:var(--ink); font-family:"Heebo",system-ui,sans-serif; -webkit-font-smoothing:antialiased;
+    background-image:radial-gradient(900px 500px at 85% -10%, rgba(255,59,78,.16), transparent 60%), radial-gradient(700px 400px at 0% 20%, rgba(255,138,61,.08), transparent 60%) }
+  body.en { direction:ltr } body.en .he { display:none } body:not(.en) .en { display:none }
+  .mono, code, pre { font-family:"IBM Plex Mono",ui-monospace,monospace }
+  .wrap { max-width:1140px; margin:0 auto; padding:0 20px }
+  nav { display:flex; justify-content:space-between; align-items:center; padding:22px 0; gap:12px }
+  .logo { font:900 21px "Heebo"; color:var(--ink); text-decoration:none; display:flex; align-items:center; gap:10px; direction:ltr }
+  .dot { width:12px; height:12px; border-radius:50%; background:var(--rec); box-shadow:0 0 0 0 rgba(255,59,78,.7); animation:pulse 1.6s infinite }
+  @keyframes pulse { 70% { box-shadow:0 0 0 12px rgba(255,59,78,0) } 100% { box-shadow:0 0 0 0 rgba(255,59,78,0) } }
+  .navr { display:flex; gap:10px; align-items:center }
+  .btn-sm { color:var(--mut); text-decoration:none; font:500 14px "IBM Plex Mono"; border:1px solid var(--line); padding:8px 12px; border-radius:9px; background:transparent; cursor:pointer }
+  .btn-sm:hover { color:var(--ink); border-color:#3a3640 }
+  .hero { display:grid; grid-template-columns:1fr 1.05fr; gap:44px; align-items:center; padding:40px 0 80px }
+  .tag { font:500 12px "IBM Plex Mono"; color:var(--glow); letter-spacing:1.5px; text-transform:uppercase }
+  h1 { font-size:clamp(38px,5.4vw,66px); line-height:1.04; letter-spacing:-1px; margin:14px 0 18px; font-weight:900 }
+  h1 em { font-style:normal; background:linear-gradient(90deg,var(--rec),var(--glow)); -webkit-background-clip:text; background-clip:text; color:transparent }
+  .lede { color:#c9c5bd; font-size:19px; line-height:1.6; max-width:540px }
+  .cta { display:flex; gap:12px; flex-wrap:wrap; margin-top:26px }
+  .btn { display:inline-flex; align-items:center; gap:10px; text-decoration:none; font:700 16px "Heebo"; padding:14px 20px; border-radius:12px }
+  .btn.p { background:var(--rec); color:#fff; box-shadow:0 10px 30px -10px rgba(255,59,78,.7) }
+  .btn.s { border:1px solid #2c2933; color:var(--ink) }
+  .meta { margin-top:16px; color:var(--mut); font:13px "IBM Plex Mono"; direction:ltr; text-align:inherit }
+  .stage { position:relative; aspect-ratio:16/10; border-radius:18px; border:1px solid #2a2730; background:linear-gradient(160deg,#16131c,#0b0a0e); overflow:hidden; box-shadow:0 40px 80px -30px rgba(0,0,0,.8) }
+  .bar { display:flex; gap:7px; padding:12px 14px; border-bottom:1px solid var(--line); direction:ltr } .bar i { width:11px; height:11px; border-radius:50%; background:#2b2830 }
+  .slide { position:absolute; inset:44px 18px 18px 18px; border-radius:10px; background:linear-gradient(135deg,#1d1a24,#121016); padding:22px; direction:ltr }
+  .slide b { display:block; font:800 22px "Heebo"; margin-bottom:12px } .ln { height:9px; border-radius:5px; background:#2a2632; margin:9px 0 } .ln.s { width:62% } .ln.m { width:80% }
+  .cam { position:absolute; bottom:28px; left:28px; width:118px; height:118px; border-radius:50%; border:3px solid #fff; background:radial-gradient(circle at 50% 38%, #e9b48f 0 18%, transparent 19%), radial-gradient(circle at 50% 95%, #3d5a80 0 42%, transparent 43%), #2b2f3a; box-shadow:0 10px 30px rgba(0,0,0,.6) }
+  .cap { position:absolute; bottom:30px; right:28px; left:170px; text-align:center; font:800 20px "Heebo"; direction:rtl; color:#fff; text-shadow:0 2px 0 #000, 0 0 12px rgba(0,0,0,.8) }
+  .cap span { background:rgba(0,0,0,.55); padding:4px 10px; border-radius:8px }
+  .panel { position:absolute; top:58px; right:30px; background:rgba(10,9,13,.85); border:1px solid #2c2933; border-radius:12px; padding:10px 12px; display:flex; align-items:center; gap:10px; font:500 13px "IBM Plex Mono"; direction:ltr; backdrop-filter:blur(6px) }
+  .panel .r { width:9px; height:9px; border-radius:50%; background:var(--rec) } .meter { display:flex; gap:2px; align-items:flex-end; height:16px }
+  .meter i { width:3px; background:var(--ok); border-radius:2px; animation:m 0.9s infinite ease-in-out } .meter i:nth-child(2){animation-delay:.15s} .meter i:nth-child(3){animation-delay:.3s} .meter i:nth-child(4){animation-delay:.45s} .meter i:nth-child(5){animation-delay:.6s}
+  @keyframes m { 0%,100% { height:4px } 50% { height:16px } }
+  section { padding:70px 0; border-top:1px solid var(--line) }
+  h2 { font-size:clamp(28px,3.6vw,42px); margin:0 0 10px; letter-spacing:-.5px; font-weight:900 }
+  .sub { color:var(--mut); font-size:18px; line-height:1.6; max-width:720px; margin:0 0 34px }
+  .grid { display:grid; grid-template-columns:repeat(3,1fr); gap:16px }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:16px; padding:22px }
+  .card h3 { margin:0 0 8px; font-size:19px } .card p { margin:0; color:#bdb8b0; line-height:1.6; font-size:15.5px }
+  .ico { font-size:24px; margin-bottom:10px; display:block }
+  .chips { display:flex; flex-wrap:wrap; gap:10px; margin-top:8px }
+  .chip { border:1px solid #2c2933; border-radius:999px; padding:9px 15px; font:500 14px "Heebo"; color:#ddd8cf; background:#0d0b11 }
+  .chip b { color:var(--glow); font-weight:700 }
+  pre.term { background:#0b0a0e; border:1px solid #2a2730; border-radius:14px; padding:20px; overflow:auto; font-size:15px; line-height:1.7; direction:ltr; text-align:left; margin:0 }
+  .term .c { color:#6f6b74 } .term .p { color:var(--ok) }
+  .two { display:grid; grid-template-columns:1fr 1fr; gap:24px; align-items:start } .two > div, .hero > div { min-width:0 }
+  table { width:100%; border-collapse:collapse; font-size:16px } th, td { padding:14px 12px; border-bottom:1px solid var(--line); text-align:inherit } th { color:var(--mut); font-weight:500 }
+  td.y { color:var(--ok); font-weight:700 } td.n { color:#8f8a93 }
+  .req { list-style:none; padding:0; margin:0; display:grid; gap:10px } .req li { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:14px 16px; color:#d6d1c8 }
+  .guides { display:grid; grid-template-columns:repeat(3,1fr); gap:14px }
+  .guides a { display:block; text-decoration:none; color:var(--ink); background:linear-gradient(160deg,#16121b,#0e0c12); border:1px solid #2c2933; border-radius:16px; padding:22px; transition:border-color .2s, transform .2s }
+  .guides a:hover { border-color:var(--rec); transform:translateY(-2px) }
+  .guides small { display:block; color:var(--glow); font:500 12px "IBM Plex Mono"; letter-spacing:1px; margin-bottom:8px; text-transform:uppercase } .guides strong { font-size:19px }
+  footer { display:flex; justify-content:space-between; gap:12px; flex-wrap:wrap; color:var(--mut); font:13px "IBM Plex Mono"; padding:30px 0 50px; direction:ltr }
+  footer a { color:#cfcac2 }
+  @media (max-width:860px) { .hero, .two { grid-template-columns:1fr } .grid, .guides { grid-template-columns:1fr } .hero { padding-top:10px } .cap { left:140px; font-size:16px } .cam { width:90px; height:90px } }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <nav>
+    <a class="logo" href="#"><span class="dot"></span>StudioRec</a>
+    <div class="navr">
+      <button class="btn-sm" id="lang">English</button>
+      <a class="btn-sm" href="https://github.com/yontanbe/studiorec">GitHub</a>
+    </div>
+  </nav>
+
+  <div class="hero">
+    <div>
+      <div class="tag"><span class="he">חינם · מקומי · למק</span><span class="en">Free · Local · For Mac</span></div>
+      <h1><span class="he">מקליטים כמו באולפן. <em>בלי ענן.</em></span><span class="en">Record like a studio. <em>No cloud.</em></span></h1>
+      <p class="lede"><span class="he">מסך, מצלמה ומיקרופון בקבצים נפרדים. סאונד פודקאסט, תמלול בעברית ובאנגלית, כתוביות צרובות ועריכה עם Claude Code. בסגנון ריברסייד ולום, והכל נשאר על המק שלכם.</span><span class="en">Screen, camera and mic in separate files. Podcast sound, Hebrew and English transcription, burned-in captions and editing with Claude Code. Riverside and Loom style, and everything stays on your Mac.</span></p>
+      <div class="cta">
+        <a class="btn p" href="https://github.com/yontanbe/studiorec/releases/latest"><span class="he">הורדה למק</span><span class="en">Download for Mac</span></a>
+        <a class="btn s" href="#install"><span class="he">התקנה מהקוד</span><span class="en">Install from source</span></a>
+      </div>
+      <div class="meta">macOS 15+ · Apple Silicon · Hebrew + English UI</div>
+    </div>
+    <div class="stage" aria-hidden="true">
+      <div class="bar"><i></i><i></i><i></i></div>
+      <div class="slide"><b>Q4 plan</b><div class="ln m"></div><div class="ln"></div><div class="ln s"></div><div class="ln m"></div></div>
+      <div class="panel"><span class="r"></span>02:14<span class="meter"><i></i><i></i><i></i><i></i><i></i></span>✂</div>
+      <div class="cam"></div>
+      <div class="cap"><span id="cap">ככה מקליטים סרטון בדקה</span></div>
+    </div>
+  </div>
+</div>
+
+<section>
+  <div class="wrap">
+    <h2><span class="he">מקליטים. הכל בנפרד.</span><span class="en">Record. Everything separate.</span></h2>
+    <p class="sub"><span class="he">כל מקור נשמר בקובץ משלו, באיכות מלאה, כדי שאפשר יהיה לבחור פריסה אחרי ההקלטה.</span><span class="en">Each source is saved in its own file at full quality, so you choose the layout after you record.</span></p>
+    <div class="grid">
+      <div class="card"><span class="ico">🖥️</span><h3><span class="he">מסך עד 60 פריימים</span><span class="en">Screen up to 60 fps</span></h3><p><span class="he">HEVC באיכות מלאה, מסך, חלון או אזור.</span><span class="en">Full quality HEVC: screen, window or area.</span></p></div>
+      <div class="card"><span class="ico">🎙️</span><h3><span class="he">מיקרופון 24 ביט</span><span class="en">24-bit microphone</span></h3><p><span class="he">WAV ללא איבוד, מד חי וקיצור ל-Voice Isolation של אפל.</span><span class="en">Lossless WAV, a live meter and a shortcut to Apple Voice Isolation.</span></p></div>
+      <div class="card"><span class="ico">🎛️</span><h3><span class="he">פאנל צף שלא מוקלט</span><span class="en">Floating panel, never recorded</span></h3><p><span class="he">זמן, השהיה, מספריים למשפט האחרון, סימנייה וטלפרומפטר.</span><span class="en">Timer, pause, scissors for the last sentence, bookmarks and a teleprompter.</span></p></div>
+    </div>
+  </div>
+</section>
+
+<section>
+  <div class="wrap">
+    <h2><span class="he">עורכים. בלי לפתוח עורך.</span><span class="en">Edit. Without an editor.</span></h2>
+    <p class="sub"><span class="he">תבנית, סאונד, כתוביות וחיתוכים, ואם רוצים, Claude Code מנקה את הטייקים בשבילכם.</span><span class="en">Layout, sound, captions and cuts, and if you want, Claude Code cleans up the takes for you.</span></p>
+    <div class="chips">
+      <span class="chip"><b>◯</b> <span class="he">עיגול מצלמה</span><span class="en">Camera circle</span></span>
+      <span class="chip"><b>◧</b> <span class="he">חצי חצי</span><span class="en">Half and half</span></span>
+      <span class="chip"><b>9:16</b> <span class="he">מפוצל לרילס</span><span class="en">Split for Reels</span></span>
+      <span class="chip"><b>🎧</b> <span class="he">פודקאסט</span><span class="en">Podcast</span></span>
+      <span class="chip"><b>▭</b> <span class="he">רק מסך</span><span class="en">Screen only</span></span>
+      <span class="chip"><b>PNG</b> <span class="he">לוגו בכל פינה</span><span class="en">Logo in any corner</span></span>
+      <span class="chip"><b>◐</b> <span class="he">טשטוש או החלפת רקע</span><span class="en">Blur or replace background</span></span>
+      <span class="chip"><b>⏵</b> <span class="he">חיתוך שקט אוטומטי</span><span class="en">Auto silence trim</span></span>
+    </div>
+    <div class="grid" style="margin-top:22px">
+      <div class="card"><span class="ico">🔊</span><h3><span class="he">סאונד אולפן</span><span class="en">Studio sound</span></h3><p><span class="he">DeepFilterNet, EQ לקול, שער רעש, דה אסר, קומפרסור ונירמול ל-16 LUFS.</span><span class="en">DeepFilterNet, voice EQ, noise gate, de-esser, compressor and 16 LUFS loudness.</span></p></div>
+      <div class="card"><span class="ico">💬</span><h3><span class="he">כתוביות בעברית</span><span class="en">Hebrew captions</span></h3><p><span class="he">תמלול מקומי שאפשר לערוך, וכתוביות צרובות בשלושה סגנונות: גרפיטי, קופסה, נקי.</span><span class="en">Local, editable transcription and burned-in captions in three styles: graffiti, box, clean.</span></p></div>
+      <div class="card"><span class="ico">🤖</span><h3><span class="he">עריכה עם Claude Code</span><span class="en">Edit with Claude Code</span></h3><p><span class="he">הוראה חופשית, או ניקוי אוטומטי של טייקים חוזרים, גמגומים ומילות מילוי. גם פקודה קולית: קלוד מחק.</span><span class="en">A free-text instruction, or automatic cleanup of retakes, stutters and filler. Voice command too: Claude delete.</span></p></div>
+    </div>
+  </div>
+</section>
+
+<section id="install">
+  <div class="wrap two">
+    <div>
+      <h2><span class="he">התקנה</span><span class="en">Install</span></h2>
+      <p class="sub"><span class="he">הכי פשוט: מורידים את האפליקציה מעמוד ה-Releases. או מתקינים מהקוד:</span><span class="en">Easiest: download the app from Releases. Or install from source:</span></p>
+      <pre class="term"><span class="c"># macOS 15+, Apple Silicon, Homebrew</span>
+<span class="p">$</span> git clone https://github.com/yontanbe/studiorec.git
+<span class="p">$</span> cd studiorec
+<span class="p">$</span> ./install.sh</pre>
+    </div>
+    <div>
+      <h2><span class="he">מה צריך</span><span class="en">What you need</span></h2>
+      <ul class="req">
+        <li><span class="he">מק עם Apple Silicon ו-macOS 15 ומעלה</span><span class="en">An Apple Silicon Mac with macOS 15 or newer</span></li>
+        <li><span class="he">Homebrew בשביל סקריפט ההתקנה</span><span class="en">Homebrew for the install script</span></li>
+        <li><span class="he">Claude Code מחובר, רק בשביל עריכה עם AI</span><span class="en">Claude Code, logged in, only for AI editing</span></li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<section>
+  <div class="wrap">
+    <h2><span class="he">StudioRec מול מקליטים בענן</span><span class="en">StudioRec vs cloud recorders</span></h2>
+    <table>
+      <tr><th></th><th>StudioRec</th><th><span class="he">מקליטים בענן</span><span class="en">Cloud recorders</span></th></tr>
+      <tr><td><span class="he">איפה הקבצים</span><span class="en">Where files live</span></td><td class="y"><span class="he">על המק שלכם</span><span class="en">On your Mac</span></td><td class="n"><span class="he">בשרתים שלהם</span><span class="en">On their servers</span></td></tr>
+      <tr><td><span class="he">מחיר</span><span class="en">Price</span></td><td class="y"><span class="he">חינם</span><span class="en">Free</span></td><td class="n"><span class="he">מנוי חודשי</span><span class="en">Monthly subscription</span></td></tr>
+      <tr><td><span class="he">תמלול בעברית</span><span class="en">Hebrew transcription</span></td><td class="y"><span class="he">כן, מקומי</span><span class="en">Yes, local</span></td><td class="n"><span class="he">משתנה</span><span class="en">Varies</span></td></tr>
+      <tr><td><span class="he">קישורי שיתוף לצוות</span><span class="en">Team share links</span></td><td class="n"><span class="he">אין</span><span class="en">No</span></td><td class="y"><span class="he">יש</span><span class="en">Yes</span></td></tr>
+    </table>
+  </div>
+</section>
+
+<section>
+  <div class="wrap">
+    <h2><span class="he">המדריך המלא</span><span class="en">The full guide</span></h2>
+    <p class="sub"><span class="he">כל הפיצ'רים, התקנה צעד אחר צעד ופקודות מהטרמינל.</span><span class="en">Every feature, step by step install and terminal commands.</span></p>
+    <div class="guides">
+      <a href="https://theailazyleader.com/he/blog/studiorec-mac-screen-recorder-guide-hebrew"><small>עברית</small><strong>המדריך המלא בעברית</strong></a>
+      <a href="https://jonathanai.io/blog/studiorec-mac-screen-recorder"><small>English</small><strong>Read the guide in English</strong></a>
+      <a href="https://yontanbe.github.io/free-tools/"><small><span class="he">עוד כלים</span><span class="en">More tools</span></small><strong><span class="he">כל הכלים החינמיים שלי</span><span class="en">All my free tools</span></strong></a>
+    </div>
+  </div>
+</section>
+
+<div class="wrap"><footer><span>StudioRec · by <a href="https://jonathanai.io">Jonathan AI</a> · <a href="https://theailazyleader.com">The AI Lazy Leader</a></span><a href="https://github.com/yontanbe/studiorec">github.com/yontanbe/studiorec</a></footer></div>
+
+<script>
+  const caps = ["ככה מקליטים סרטון בדקה", "סאונד אולפן, בלי אולפן", "כתוביות בעברית, אוטומטית"];
+  let i = 0; setInterval(() => { i = (i + 1) % caps.length; document.getElementById("cap").textContent = caps[i]; }, 2400);
+  const b = document.body, btn = document.getElementById("lang");
+  function setLang(en) { b.classList.toggle("en", en); document.documentElement.lang = en ? "en" : "he"; document.documentElement.dir = en ? "ltr" : "rtl"; btn.textContent = en ? "עברית" : "English"; try { localStorage.setItem("sr-lang", en ? "en" : "he") } catch (e) {} }
+  let saved = null; try { saved = localStorage.getItem("sr-lang") } catch (e) {}
+  setLang(saved ? saved === "en" : !(navigator.language || "").startsWith("he"));
+  btn.onclick = () => setLang(!b.classList.contains("en"));
+</script>
+</body>
+</html>
