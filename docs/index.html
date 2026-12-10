@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="he" dir="rtl">
+<html lang="en" dir="ltr">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -70,7 +70,7 @@
   @media (max-width:860px) { .hero, .two { grid-template-columns:1fr } .grid, .guides { grid-template-columns:1fr } .hero { padding-top:10px } .cap { left:140px; font-size:16px } .cam { width:90px; height:90px } }
 </style>
 </head>
-<body>
+<body class="en">
 <div class="wrap">
   <nav>
     <a class="logo" href="#"><span class="dot"></span>StudioRec</a>
@@ -189,7 +189,7 @@
   const b = document.body, btn = document.getElementById("lang");
   function setLang(en) { b.classList.toggle("en", en); document.documentElement.lang = en ? "en" : "he"; document.documentElement.dir = en ? "ltr" : "rtl"; btn.textContent = en ? "עברית" : "English"; try { localStorage.setItem("sr-lang", en ? "en" : "he") } catch (e) {} }
   let saved = null; try { saved = localStorage.getItem("sr-lang") } catch (e) {}
-  setLang(saved ? saved === "en" : !(navigator.language || "").startsWith("he"));
+  setLang(saved ? saved === "en" : true);
   btn.onclick = () => setLang(!b.classList.contains("en"));
 </script>
 </body>
