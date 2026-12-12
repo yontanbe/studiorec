@@ -75,7 +75,7 @@ from pathlib import Path
 name = Path(sys.argv[0]).name
 args = sys.argv[1:]
 if name == "claude":
-    assert args == ["-p","--output-format","text"]
+    assert args == ["-p","--output-format","text","--tools",""]
 elif name == "codex":
     assert args[:-2] == ["exec","--skip-git-repo-check","--sandbox","read-only","--ephemeral","-o"] and args[-1] == "-"
 elif name == "agy":

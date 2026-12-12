@@ -127,14 +127,12 @@ studiorec_install() {
     Linux) platform=linux ;;
     *) echo "Use install-windows.bat or install.ps1 on Windows." >&2; return 1 ;;
   esac
-  if [[ -n "${BASH_SOURCE[0]:-}" ]]; then
+  if [[ -n "${BASH_SOURCE[0]:-}" && -f "${BASH_SOURCE[0]}" ]]; then
     repo_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-  fi
-  for candidate in "$repo_dir" "$PWD"; do
-    if [[ -n "$candidate" && -f "$candidate/scripts/install-$platform.sh" && -f "$candidate/engine/studio_web.py" ]]; then
-      exec bash "$candidate/scripts/install-$platform.sh" "$@"
+    if [[ -f "$repo_dir/scripts/install-$platform.sh" && -f "$repo_dir/engine/studio_web.py" ]]; then
+      exec bash "$repo_dir/scripts/install-$platform.sh" "$@"
     fi
-  done
+  fi
   if [[ "$platform" == macos ]]; then
     studiorec_xcode
   elif ! command -v git >/dev/null; then

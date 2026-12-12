@@ -34,10 +34,8 @@
     }
 
     function Get-Repo {
-        foreach ($candidate in @($ScriptRoot, (Get-Location).Path)) {
-            if ($candidate -and (Test-Path (Join-Path $candidate 'engine\studio_web.py'))) {
-                return $candidate
-            }
+        if ($ScriptRoot -and (Test-Path (Join-Path $ScriptRoot 'engine\studio_web.py'))) {
+            return $ScriptRoot
         }
         $git = Find-Tool git.exe
         if (!$git) {
@@ -108,10 +106,16 @@
         Write-Host "Downloading $Name"
         $curl = Find-Tool curl.exe
         if ($curl) {
-            & $curl -fL --retry 3 --continue-at - -o "$target.part" $Url
-            if ($LASTEXITCODE -ne 0) {
-                & $curl -fL --retry 3 -o "$target.part" $Url
-                if ($LASTEXITCODE -ne 0) { throw "Failed to download $Name." }
+            $prevEap = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            try {
+                & $curl -fL --retry 3 --continue-at - -o "$target.part" $Url
+                if ($LASTEXITCODE -ne 0) {
+                    & $curl -fL --retry 3 -o "$target.part" $Url
+                    if ($LASTEXITCODE -ne 0) { throw "Failed to download $Name." }
+                }
+            } finally {
+                $ErrorActionPreference = $prevEap
             }
         } else {
             Invoke-WebRequest -UseBasicParsing -Uri $Url -OutFile "$target.part"

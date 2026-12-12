@@ -7,7 +7,12 @@ import AppKit
 extension RecSession {
     func resolvedClipURL(_ clip: SocialClip) -> URL? {
         guard let out = clip.outputFile, !out.isEmpty else { return nil }
-        let u = out.hasPrefix("/") ? URL(fileURLWithPath: out) : file(out)
+        // Reject absolute paths and any traversal: clip outputs must stay inside the session folder.
+        let parts = out.split(separator: "/", omittingEmptySubsequences: false)
+        guard !out.hasPrefix("/"), !out.contains("\\"), !parts.contains(".."), !parts.contains(where: { $0.isEmpty }) else { return nil }
+        let base = url.standardizedFileURL.path
+        let u = file(out).standardizedFileURL
+        guard u.path.hasPrefix(base + "/") else { return nil }
         return FileManager.default.fileExists(atPath: u.path) ? u : nil
     }
 }

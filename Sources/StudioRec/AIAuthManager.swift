@@ -387,24 +387,45 @@ final class AIAuthManager: ObservableObject {
         let sem = DispatchSemaphore(value: 0)
         proc.terminationHandler = { _ in sem.signal() }
 
+        // Drain both pipes concurrently so a chatty child can never block on a full pipe buffer.
+        let drain = DispatchGroup()
+        let outBox = PipeDataBox()
+        let errBox = PipeDataBox()
+        drain.enter()
+        DispatchQueue.global(qos: .utility).async {
+            outBox.value = outPipe.fileHandleForReading.readDataToEndOfFile()
+            drain.leave()
+        }
+        drain.enter()
+        DispatchQueue.global(qos: .utility).async {
+            errBox.value = errPipe.fileHandleForReading.readDataToEndOfFile()
+            drain.leave()
+        }
+
         do {
             try proc.run()
         } catch {
+            try? outPipe.fileHandleForWriting.close()
+            try? errPipe.fileHandleForWriting.close()
             return (-1, "", error.localizedDescription)
         }
 
         let waitResult = sem.wait(timeout: .now() + timeout)
         if waitResult == .timedOut {
             if proc.isRunning { proc.terminate() }
+            _ = drain.wait(timeout: .now() + 2)
             return (-2, "", "Timed out")
         }
-
-        let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-        let outStr = String(data: outData, encoding: .utf8) ?? ""
-        let errStr = String(data: errData, encoding: .utf8) ?? ""
+        drain.wait()
+        let outStr = String(data: outBox.value, encoding: .utf8) ?? ""
+        let errStr = String(data: errBox.value, encoding: .utf8) ?? ""
         return (proc.terminationStatus, outStr, errStr)
     }
+}
+
+/// Mutable holder used to hand pipe output back from a background drain thread (written once, read after `drain.wait()`).
+private final class PipeDataBox: @unchecked Sendable {
+    var value = Data()
 }
 
 // MARK: - Local Models & Mastering Stack Check

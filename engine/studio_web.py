@@ -1297,12 +1297,20 @@ class Handler(BaseHTTPRequestHandler):
         if host and host not in self._allowed_hosts():
             raise RequestError("StudioRec accepts loopback Host headers only.", 403)
         if is_write:
+            p = self.server.port
+            allowed_origins = {f"http://127.0.0.1:{p}", f"http://localhost:{p}", f"http://[::1]:{p}"}
             origin = (self.headers.get("Origin") or "").strip().lower()
             if origin:
-                p = self.server.port
-                allowed_origins = {f"http://127.0.0.1:{p}", f"http://localhost:{p}", f"http://[::1]:{p}"}
                 if origin not in allowed_origins:
                     raise RequestError("Cross-origin write rejected.", 403)
+            else:
+                # No Origin header: only accept requests a browser marks as same-origin / non-browser.
+                fetch_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+                if fetch_site and fetch_site not in ("same-origin", "none"):
+                    raise RequestError("Cross-site write rejected.", 403)
+            ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+            if ctype not in ("application/json", "application/octet-stream", "multipart/form-data", "") :
+                raise RequestError("Unsupported content type for write.", 415)
 
     def send_json(self, payload, status: int = 200):
         raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -2788,7 +2796,7 @@ function renderTimeline() {
 
   // Video & Audio tracks
   const files = currentSession.files || {};
-  document.getElementById("laneVideo").innerHTML = `<div class="tl-block tl-video" style="inset-inline-start:0;width:100%;">${files.screen || files.camera || "Video"} (${fmtTime(dur)})</div>`;
+  document.getElementById("laneVideo").innerHTML = `<div class="tl-block tl-video" style="inset-inline-start:0;width:100%;">${escapeHtml(files.screen || files.camera || "Video")} (${fmtTime(dur)})</div>`;
   document.getElementById("laneAudio").innerHTML = `<div class="tl-block tl-audio" style="inset-inline-start:0;width:100%;">${files.mic_clean ? "🎙️ mic_clean.wav (Studio Mastered)" : "mic.wav"}</div>`;
 
   // AI Cuts
@@ -2983,7 +2991,7 @@ function renderClipsGrid() {
     const isStory = clip.kind === "story";
     const baseUrl = `/media/${encodeURIComponent(currentSession.name)}`;
     const mediaHtml = clip.output_file
-      ? `<video controls playsinline preload="metadata" src="${baseUrl}/${clip.output_file}?v=${Date.now()}"></video>`
+      ? `<video controls playsinline preload="metadata" src="${baseUrl}/${clip.output_file.split("/").map(encodeURIComponent).join("/")}?v=${Date.now()}"></video>`
       : `<div style="padding:20px;text-align:center;color:var(--muted);">
            <div style="font-size:28px;margin-bottom:8px;">📱</div>
            <div>9:16 ${isStory ? "Story" : "Social"}</div>
@@ -3003,7 +3011,7 @@ function renderClipsGrid() {
         <div class="clip-video-box">${mediaHtml}</div>
         <div style="display:flex;gap:6px;flex-wrap:wrap;">
           <button class="btn-primary btn-sm" style="flex:1;" onclick="runEngine('render_clips', {clip_id:'${escapeHtml(clip.id)}'})">${t("render_clip")}</button>
-          ${clip.output_file ? `<a href="${baseUrl}/${clip.output_file}?download=1" style="text-decoration:none;"><button class="btn-success btn-sm" type="button">${t("dl_clip")}</button></a>` : ""}
+          ${clip.output_file ? `<a href="${baseUrl}/${clip.output_file.split("/").map(encodeURIComponent).join("/")}?download=1" style="text-decoration:none;"><button class="btn-success btn-sm" type="button">${t("dl_clip")}</button></a>` : ""}
           <button class="btn-sm" onclick="switchTab('studio');seekTo(${Number(clip.start)})">${t("jump_master")}</button>
         </div>
       </div>`;

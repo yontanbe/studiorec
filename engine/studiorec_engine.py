@@ -330,7 +330,7 @@ def run_ai_prompt(provider: str, prompt: str) -> str:
     with tempfile.TemporaryDirectory() as directory:
         output = Path(directory) / "response.txt"
         commands = {
-            "claude": [cli, "-p", "--output-format", "text"],
+            "claude": [cli, "-p", "--output-format", "text", "--tools", ""],
             "codex": [cli, "exec", "--skip-git-repo-check", "--sandbox", "read-only", "--ephemeral",
                       "-o", str(output), "-"],
             "antigravity": [cli, "-p", "--output-format", "text", "--disable-slash-commands", prompt],

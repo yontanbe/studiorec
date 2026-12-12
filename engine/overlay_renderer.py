@@ -27,9 +27,53 @@ LANCZOS = Image.Resampling.LANCZOS
 @lru_cache(maxsize=64)
 def font(size, bold=True):
     face = "Arial Bold.ttf" if bold else "Arial.ttf"
-    for path in (f"/System/Library/Fonts/Supplemental/{face}", "/System/Library/Fonts/SFHebrew.ttf",
-                 "/Library/Fonts/Arial Unicode.ttf", "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
-                 "DejaVuSans-Bold.ttf" if bold else "DejaVuSans.ttf"):
+    candidates = [
+        # macOS
+        f"/System/Library/Fonts/Supplemental/{face}",
+        "/System/Library/Fonts/SFHebrew.ttf",
+        "/Library/Fonts/Arial Unicode.ttf",
+        "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+        # Windows
+        *(
+            (
+                "C:/Windows/Fonts/arialbd.ttf",
+                "C:/Windows/Fonts/segoeuib.ttf",
+                "C:/Windows/Fonts/arial.ttf",
+                "C:/Windows/Fonts/segoeui.ttf",
+            )
+            if bold
+            else (
+                "C:/Windows/Fonts/arial.ttf",
+                "C:/Windows/Fonts/segoeui.ttf",
+                "C:/Windows/Fonts/arialbd.ttf",
+                "C:/Windows/Fonts/segoeuib.ttf",
+            )
+        ),
+        # Linux
+        *(
+            (
+                "/usr/share/fonts/truetype/noto/NotoSansHebrew-Bold.ttf",
+                "/usr/share/fonts/truetype/noto/NotoSansBold.ttf",
+                "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+                "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans-Bold.ttf",
+            )
+            if bold
+            else (
+                "/usr/share/fonts/truetype/noto/NotoSansHebrew-Regular.ttf",
+                "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+                "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
+                "/usr/share/fonts/truetype/noto/NotoSansHebrew-Bold.ttf",
+                "/usr/share/fonts/truetype/noto/NotoSansBold.ttf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+            )
+        ),
+        "DejaVuSans-Bold.ttf" if bold else "DejaVuSans.ttf",
+        "DejaVuSans.ttf",
+        "Arial.ttf",
+    ]
+    for path in candidates:
         try:
             return ImageFont.truetype(path, max(1, int(size)))
         except OSError:
