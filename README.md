@@ -1,52 +1,84 @@
 # StudioRec
 
-הקלטת מסך, מצגת, מצלמה ומיקרופון על המק, בסגנון ריברסייד ולום. סאונד פודקאסט של אולפן, תמלול בעברית ובאנגלית, כתוביות צרובות ועריכה עם Claude Code. הכל רץ מקומית.
+**אולפן הקלטה, עריכת AI אולפנית ויצירת קליפים מקומי — למק, ווינדוס ולינוקס.**  
+**Local-first Screen, Camera & Studio Voice Recorder, Premiere-style AI Magic Studio, and 9:16 Clip Generator for macOS, Windows & Linux.**
 
-## Guides and website
+100% מקומי על המחשב שלך. בלי מפתחות API, בלי ענן חובה — משתמש ישירות בחשבונות ה-AI CLI שכבר מחוברים אצלך (`Claude Code`, `Codex`, `Antigravity`, `Gemini CLI`).
 
-- Website and demo: https://yontanbe.github.io/studiorec/
-- Full guide in English: https://jonathanai.io/blog/studiorec-mac-screen-recorder
-- מדריך מלא בעברית: https://theailazyleader.com/he/blog/studiorec-mac-screen-recorder-guide-hebrew
-- More free tools: https://github.com/yontanbe/free-tools
+---
 
-## התקנה
+## ⚡ התקנה בשורה אחת / One-Line Install
 
+### macOS (Apple Silicon / Intel)
+```bash
+curl -fsSL https://raw.githubusercontent.com/yontanbe/studiorec/main/install.sh | bash
 ```
-git clone https://github.com/yontanbe/studiorec.git
-cd studiorec
-./install.sh
+או דאבל-קליק על **`StudioRec-Install.command`** מתוך התיקייה (מתקין גם את האפליקציה הטבעית `StudioRec.app` וגם את `studiorec-web`).
+
+### Windows (PowerShell)
+```powershell
+irm https://raw.githubusercontent.com/yontanbe/studiorec/main/install.ps1 | iex
 ```
+או דאבל-קליק על **`install-windows.bat`** (יוצר קיצור דרך `StudioRec` על שולחן העבודה).
 
-דרישות: macOS 15 ומעלה, Apple Silicon, Homebrew. בשביל עריכה עם Claude צריך Claude Code מותקן ומחובר (`claude` בטרמינל).
-
-## מה יש
-
-הקלטה
-- מסך, מצלמה ומיקרופון במקביל, כל אחד בקובץ נפרד (מסך HEVC עד 60 פריימים, מיקרופון WAV 24 ביט)
-- מד מיקרופון חי לפני ובזמן הקלטה, וקיצור ל Voice Isolation של אפל
-- השהיה והמשך, ספירה לאחור, Shift Cmd R
-- פאנל צף ליד המצלמה שלא נכנס להקלטה: זמן, מד מיקרופון, השהיה, עצירה, מספריים (מחק את המשפט האחרון), סימנייה, טלפרומפטר עם מהירות וגודל טקסט
-- בועת מצלמה צפה
-
-עריכה
-- תבניות: עיגול (גוררים ומשנים גודל), חצי חצי, מפוצל 9:16, פודקאסט, רק מסך
-- לוגו PNG שקוף בכל פינה, עם גודל ושקיפות
-- החלפת רקע מאחוריך: טשטוש או תמונה (Vision של אפל, מקומי)
-- חיתוך אוטומטי של השקט בהתחלה ובסוף
-- תמלול שאפשר לערוך, מספריים לכל קטע, ציר זמן עם חיתוכים וסימניות
-- פקודה קולית בזמן הקלטה: קלוד מחק, מחק את זה, Claude delete
-- עריכה עם Claude Code: הוראה חופשית בטקסט, או ניקוי אוטומטי של טייקים חוזרים, גמגומים ומילוי
-- סאונד אולפן: DeepFilterNet, EQ לקול, שער רעש, דה אסר, קומפרסור, נירמול ל 16 LUFS
-- כתוביות צרובות: גרפיטי, קופסה, נקי
-- ממשק בעברית ובאנגלית
-
-## מהטרמינל
-
+### Linux (Ubuntu / Debian / Fedora / Arch)
+```bash
+curl -fsSL https://raw.githubusercontent.com/yontanbe/studiorec/main/install.sh | bash
 ```
-E=~/.studiorec/venv/bin/python3 ~/.studiorec/engine/studiorec_engine.py
-$E all <תיקיית הקלטה>
-$E claude <תיקיית הקלטה> --instruction "תמחק את החלק על המחיר"
-$E claude <תיקיית הקלטה> --auto
+מתקין את מנוע העיבוד, FFmpeg + `libass`, `whisper.cpp`, מודלי השפה ואת **`~/.local/bin/studiorec`** + קיצור בתפריט האפליקציות.
+
+### Electron Desktop Packaging (`desktop/`)
+לבניית אפליקציית דסקטופ עצמאית (`.exe` / `.AppImage` / `.dmg`):
+```bash
+cd desktop && npm install
+npm run dist:win     # Windows NSIS installer
+npm run dist:linux   # Linux AppImage
+npm run dist:mac     # macOS DMG
 ```
 
-בדיקות: `tests/smoke.sh` רץ על כל שינוי על מק בענן (GitHub Actions), והאפליקציה הבנויה מתפרסמת ב Releases.
+---
+
+## ✨ מה יש בפנים / Features
+
+### 🎙️ הקלטה חיה / Live Recording
+- **רקע חי של Apple Vision בזמן ההקלטה / Live Apple Vision Background**: טשטוש, אולפן כהה/חם, גרדיאנט או תמונה מותאמת בזמן אמת (macOS).
+- **פאנל HUD צף ובלתי נראה להקלטה / Invisible Floating HUD (`sharingType = .none`)**: שעון, מד מיקרופון חי, השהיה/המשך, כפתור מספריים ("מחק את המשפט האחרון"), סימנייה וטלפרומפטר — לא נכנס לוידאו המוקלט.
+- **Cross-Platform Web Studio (`engine/studio_web.py`)**: מקליט מסך + מצלמה + מיקרופון ב-WebRTC עם תצוגת Canvas חיה, מד עוצמה וייבוא קבצי וידאו קיימים (MP4/MOV/WebM).
+- **פקודות קוליות תוך כדי הקלטה**: אמור `"קלוד מחק"` / `"מחק את זה"` / `"Claude delete"` כדי לחתוך טייק חוזר אוטומטית.
+
+### ✨ במאי AI בסגנון Premiere Pro / Premiere-style AI Magic Studio
+- **עובד בכל אורך סרטון (Any Video Length)**: ניתוח מבוזר (Map-Reduce) על סגמנטים חופפים של התמלול — לסרטוני 30 שניות או הדרכות של שעתיים.
+- **ציר זמן רב-ערוצי (Multi-Track Visual Timeline)**: ערוצי וידאו, סאונד, חיתוכי AI (עם נימוק ואפשרות אישור/ביטול), זום ואנימציות, פרקים וקליפים.
+- **זום חכם להדרכות / Smart Tutorial Auto-Zoom In/Out**: מזהה איפה יש תנועה/לחיצה במסך ומתמקד אוטומטית באזור הפעיל עם אנימציית זום חלקה.
+- **7 תבניות אולפן / 7 Studio Templates**: `Loom Bubble`, `Studio Frame`, `Slides 70/30`, `Studio Podcast`, `Reels 9:16`, `Half & Half`, `Screen Only` + 6 ערכות צבע לבמה.
+- **3 קליפים לרשתות + 3 קליפים לסטורי (9:16)**: בוחר אוטומטית 3 רגעי שיא ל-Reels/TikTok/Shorts (25–60 שנ') ו-3 רגעי Story חדים (10–25 שנ') עם כותרת פתיחה (Hook) וציון התאמה.
+
+### 🎧 סאונד אולפני וכתוביות צרובות / Broadcast Audio & Captions
+- **Spotify Pedalboard + NoiseReduce + DeepFilterNet + 2-Pass EBU R128 (`-16 LUFS`)**: שרשרת סאונד אולפנית לקול (HPF, שער רעש, EQ כירורגי, דה-אסר, קומפרסור כפול ונירמול שידור).
+- **אפקטי סאונד פרוצדורליים (Procedural SFX)**: `whoosh_in`, `whoosh_out`, `pop_callout`, `chapter_chime`, `hook_riser` ב-48kHz סטריאו.
+- **תמלול וכתוביות צרובות מקומיות**: `ivrit.ai` (`ggml-ivrit-turbo.bin`) לעברית + Whisper (`ggml-large-v3-turbo.bin`) לאנגלית, בסגנונות `Graffiti`, `Box` ו-`Clean` (RTL מלא).
+
+### 🤖 מרכז 4 חשבונות AI (סגנון T3 Code) / 4 Local AI Accounts
+בלי הדבקת מפתחות API באפליקציה — בודק ומשתמש בחשבונות ה-CLI המקומיים שלך:
+1. **Claude Code** (`claude auth login`)
+2. **Codex** (`codex login`)
+3. **Antigravity** (`agy login`)
+4. **Gemini CLI** (`gemini`)
+
+---
+
+## 🛠️ הרצה מהטרמינל / CLI Usage
+
+```bash
+# Launch Cross-Platform Local Web Studio
+~/.studiorec/venv/bin/python3 ~/.studiorec/engine/studio_web.py --open
+
+# Check 4 AI CLI accounts status
+~/.studiorec/venv/bin/python3 ~/.studiorec/engine/studio_web.py --ai-status
+
+# Run full AI Director pipeline on a recording folder
+E="$HOME/.studiorec/venv/bin/python3 $HOME/.studiorec/engine/studiorec_engine.py"
+$E director_all ~/Movies/StudioRec/<session> --provider claude --lang he
+```
+
+CI: `tests/smoke.sh` + syntax & compile checks run on every push to `main` / `master` via [`.github/workflows/build.yml`](.github/workflows/build.yml).

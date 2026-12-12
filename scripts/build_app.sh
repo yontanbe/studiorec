@@ -22,13 +22,16 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleVersion</key><string>1</string>
   <key>CFBundleShortVersionString</key><string>0.1.0</string>
-  <key>LSMinimumSystemVersion</key><string>15.0</string>
+  <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>NSCameraUsageDescription</key><string>StudioRec מקליט את המצלמה</string>
   <key>NSMicrophoneUsageDescription</key><string>StudioRec מקליט את המיקרופון</string>
   <key>NSScreenCaptureUsageDescription</key><string>StudioRec מקליט את המסך</string>
+  <key>NSAppleEventsUsageDescription</key><string>StudioRec uses Apple Events for user-requested recording controls.</string>
 </dict>
 </plist>
 PLIST
 
-codesign --force --deep --sign - "$APP"
+plutil -lint "$APP/Contents/Info.plist"
+codesign --force --sign - "$APP"
+codesign --verify --strict "$APP"
 echo "נבנה: $APP"

@@ -1,14 +1,13 @@
-// swift-tools-version:6.0
+// swift-tools-version:5.10
 import PackageDescription
 
 let package = Package(
     name: "StudioRec",
-    platforms: [.macOS(.v15)],
+    platforms: [.macOS(.v14)],
     targets: [
         .executableTarget(
             name: "StudioRec",
-            path: "Sources/StudioRec",
-            swiftSettings: [.swiftLanguageMode(.v5)]
+            path: "Sources/StudioRec"
         )
     ]
 )

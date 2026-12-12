@@ -1,8 +1,279 @@
 import Foundation
+import SwiftUI
+
+// MARK: - Devices & Capture Targets
 
 struct DeviceOption: Identifiable, Hashable {
     let id: String
     let name: String
+}
+
+// MARK: - Live Background Settings
+
+enum BackgroundMode: String, Codable, CaseIterable, Identifiable {
+    case none
+    case blur
+    case studioDark
+    case studioWarm
+    case gradient
+    case image
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .none: return tr("רגיל", "Original")
+        case .blur: return tr("טשטוש", "Blur")
+        case .studioDark: return tr("אולפן כהה", "Dark Studio")
+        case .studioWarm: return tr("אולפן חם", "Warm Studio")
+        case .gradient: return tr("גרדיאנט", "Gradient")
+        case .image: return tr("תמונה", "Image")
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .none: return "person.crop.square"
+        case .blur: return "aqi.medium"
+        case .studioDark: return "moon.stars.fill"
+        case .studioWarm: return "sun.max.fill"
+        case .gradient: return "paintpalette.fill"
+        case .image: return "photo.fill"
+        }
+    }
+}
+
+struct BackgroundConfig: Codable, Equatable, Hashable {
+    var mode: BackgroundMode = .none
+    var blurStrength: Double = 0.65      // 0.15 ... 1.0
+    var gradientPreset: String = "ocean" // midnight, ocean, sunset, emerald, purple
+    var imagePath: String? = nil
+
+    var key: String {
+        "\(mode.rawValue)|\(String(format: "%.2f", blurStrength))|\(gradientPreset)|\(imagePath ?? "")"
+    }
+}
+
+// MARK: - Stage Themes & Templates
+
+enum StageTheme: String, Codable, CaseIterable, Identifiable {
+    case midnight
+    case obsidian
+    case ocean
+    case sunset
+    case emerald
+    case minimal
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .midnight: return tr("חצות", "Midnight")
+        case .obsidian: return tr("שחור אולפן", "Obsidian")
+        case .ocean: return tr("אוקיינוס", "Ocean")
+        case .sunset: return tr("שקיעה", "Sunset")
+        case .emerald: return tr("אזמרגד", "Emerald")
+        case .minimal: return tr("בהיר נקי", "Minimal")
+        }
+    }
+
+    var colors: [Color] {
+        switch self {
+        case .midnight: return [Color(red: 0.06, green: 0.07, blue: 0.14), Color(red: 0.13, green: 0.09, blue: 0.22)]
+        case .obsidian: return [Color(red: 0.05, green: 0.05, blue: 0.07), Color(red: 0.09, green: 0.09, blue: 0.12)]
+        case .ocean: return [Color(red: 0.04, green: 0.15, blue: 0.28), Color(red: 0.07, green: 0.34, blue: 0.44)]
+        case .sunset: return [Color(red: 0.24, green: 0.07, blue: 0.18), Color(red: 0.48, green: 0.17, blue: 0.14)]
+        case .emerald: return [Color(red: 0.04, green: 0.18, blue: 0.16), Color(red: 0.08, green: 0.32, blue: 0.24)]
+        case .minimal: return [Color(red: 0.88, green: 0.90, blue: 0.94), Color(red: 0.78, green: 0.82, blue: 0.88)]
+        }
+    }
+}
+
+struct TemplatePreset: Identifiable, Codable, Equatable, Hashable {
+    var id: String
+    var nameHe: String
+    var nameEn: String
+    var icon: String
+    var layout: String           // loom, studio, present, side, split, podcast, screen
+    var stageTheme: String       // StageTheme.rawValue
+    var camShape: String         // circle, rounded
+    var camX: Double
+    var camY: Double
+    var camSize: Double
+    var screenPadding: Double
+    var screenRadius: Double
+    var captionStyle: String
+    var isBuiltIn: Bool = true
+
+    var displayName: String { tr(nameHe, nameEn) }
+
+    static let builtIn: [TemplatePreset] = [
+        TemplatePreset(
+            id: "preset-loom", nameHe: "מצגת בועה", nameEn: "Loom Bubble", icon: "circle.circle",
+            layout: "loom", stageTheme: "midnight", camShape: "circle",
+            camX: 0.86, camY: 0.78, camSize: 0.25, screenPadding: 0.0, screenRadius: 0, captionStyle: "graffiti"
+        ),
+        TemplatePreset(
+            id: "preset-studio", nameHe: "מסגרת אולפן", nameEn: "Studio Frame", icon: "macwindow.on.rectangle",
+            layout: "studio", stageTheme: "ocean", camShape: "rounded",
+            camX: 0.86, camY: 0.78, camSize: 0.26, screenPadding: 0.05, screenRadius: 22, captionStyle: "box"
+        ),
+        TemplatePreset(
+            id: "preset-present", nameHe: "מצגת 70/30", nameEn: "Slides 70/30", icon: "rectangle.split.2x1.fill",
+            layout: "present", stageTheme: "midnight", camShape: "rounded",
+            camX: 0.85, camY: 0.5, camSize: 0.28, screenPadding: 0.04, screenRadius: 18, captionStyle: "clean"
+        ),
+        TemplatePreset(
+            id: "preset-podcast", nameHe: "פודקאסט אולפני", nameEn: "Studio Podcast", icon: "person.crop.rectangle",
+            layout: "podcast", stageTheme: "obsidian", camShape: "rounded",
+            camX: 0.5, camY: 0.5, camSize: 0.26, screenPadding: 0.0, screenRadius: 0, captionStyle: "clean"
+        ),
+        TemplatePreset(
+            id: "preset-reels", nameHe: "רילס 9:16", nameEn: "Reels 9:16", icon: "rectangle.split.1x2",
+            layout: "split", stageTheme: "sunset", camShape: "rounded",
+            camX: 0.5, camY: 0.75, camSize: 0.26, screenPadding: 0.0, screenRadius: 0, captionStyle: "graffiti"
+        ),
+        TemplatePreset(
+            id: "preset-side", nameHe: "חצי חצי", nameEn: "Half & Half", icon: "rectangle.split.2x1",
+            layout: "side", stageTheme: "emerald", camShape: "rounded",
+            camX: 0.75, camY: 0.5, camSize: 0.26, screenPadding: 0.03, screenRadius: 16, captionStyle: "box"
+        ),
+        TemplatePreset(
+            id: "preset-screen", nameHe: "רק מסך", nameEn: "Screen Only", icon: "display",
+            layout: "screen", stageTheme: "obsidian", camShape: "circle",
+            camX: 0.86, camY: 0.78, camSize: 0.24, screenPadding: 0.0, screenRadius: 0, captionStyle: "clean"
+        )
+    ]
+
+    static func loadCustom() -> [TemplatePreset] {
+        guard let data = UserDefaults.standard.data(forKey: "customTemplatePresets"),
+              let list = try? JSONDecoder().decode([TemplatePreset].self, from: data) else { return [] }
+        return list
+    }
+
+    static func saveCustom(_ list: [TemplatePreset]) {
+        if let data = try? JSONEncoder().encode(list) {
+            UserDefaults.standard.set(data, forKey: "customTemplatePresets")
+        }
+    }
+}
+
+// MARK: - AI Providers (4 Tools Hub)
+
+enum AIProviderKind: String, Codable, CaseIterable, Identifiable {
+    case claude
+    case codex
+    case antigravity
+    case gemini
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .claude: return "Claude Code"
+        case .codex: return "Codex"
+        case .antigravity: return "Antigravity"
+        case .gemini: return "Gemini CLI"
+        }
+    }
+
+    var cliName: String {
+        switch self {
+        case .claude: return "claude"
+        case .codex: return "codex"
+        case .antigravity: return "agy"
+        case .gemini: return "gemini"
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .claude: return "sparkles"
+        case .codex: return "terminal.fill"
+        case .antigravity: return "atom"
+        case .gemini: return "wand.and.stars"
+        }
+    }
+
+    var loginCommand: String {
+        switch self {
+        case .claude: return "claude auth login"
+        case .codex: return "codex login"
+        case .antigravity: return "agy login"
+        case .gemini: return "gemini"
+        }
+    }
+
+    var installHint: String {
+        switch self {
+        case .claude: return "npm install -g @anthropic-ai/claude-code"
+        case .codex: return "npm install -g @openai/codex"
+        case .antigravity: return "https://antigravity.google"
+        case .gemini: return "npm install -g @google/gemini-cli"
+        }
+    }
+}
+
+// MARK: - Presentation Animations & Overlays
+
+struct OverlayAnimation: Identifiable, Codable, Equatable, Hashable {
+    var id: String = UUID().uuidString
+    var type: String = "callout"       // lower_third, callout, chapter, zoom, emoji_pop
+    var start: Double = 0.0
+    var duration: Double = 3.5
+    var title: String = ""
+    var subtitle: String? = nil
+    var position: String = "bl"        // bl, br, tl, tr, center
+    var accent: String = "#FF3B30"
+    var zoomX: Double = 0.5
+    var zoomY: Double = 0.5
+    var zoomScale: Double = 1.18
+    var source: String? = nil          // nil = manual, "ai"
+
+    enum CodingKeys: String, CodingKey {
+        case id, type, start, duration, title, subtitle, position, accent, source
+        case zoomX = "zoom_x"
+        case zoomY = "zoom_y"
+        case zoomScale = "zoom_scale"
+    }
+
+    var end: Double { start + duration }
+
+    static func typeLabel(_ t: String) -> String {
+        switch t {
+        case "lower_third": return tr("כותרת תחתונה (שם)", "Lower Third")
+        case "callout": return tr("כרטיס הדגשה", "Key Callout")
+        case "chapter": return tr("כותרת פרק", "Chapter Banner")
+        case "zoom": return tr("זום על המצגת", "Slide Zoom")
+        case "emoji_pop": return tr("פופ אייקון", "Pop Badge")
+        default: return t
+        }
+    }
+}
+
+// MARK: - Recording Session & Metadata
+
+struct Marker: Codable, Hashable {
+    var type: String   // cut_prev = מחק את המשפט האחרון, mark = סימון
+    var time: Double
+}
+
+struct SceneEvent: Codable, Hashable, Equatable {
+    var time: Double
+    var layout: String
+}
+
+struct SessionMeta: Codable {
+    var startedAt: String?
+    var stoppedAt: String?
+    var segments: Int?
+    var duration: Double?
+    var markers: [Marker]?
+    var sceneChanges: [SceneEvent]?
+    var backgroundAppliedLive: Bool?
+    var initialLayout: String?
+    var initialTheme: String?
+    var initialCamShape: String?
 }
 
 struct RecSession: Identifiable, Hashable {
@@ -14,7 +285,10 @@ struct RecSession: Identifiable, Hashable {
 
     /// הקלטה עם השהיות נשמרת בחלקים (screen_001.mov...) עד שהמנוע מחבר אותם.
     var needsPrepare: Bool {
-        (!has("screen.mov") && has("screen_001.mov")) || (!has("mic.wav") && has("mic_001.wav")) || !has("edit.json")
+        (!has("screen.mov") && has("screen_001.mov"))
+            || (!has("camera.mov") && has("camera_001.mov"))
+            || (!has("mic.wav") && has("mic_001.wav"))
+            || !has("edit.json")
     }
 
     var title: String {
@@ -26,31 +300,142 @@ struct RecSession: Identifiable, Hashable {
         return outF.string(from: d)
     }
 
-    var markers: [Marker] {
-        guard let data = try? Data(contentsOf: file("session.json")),
-              let meta = try? JSONDecoder().decode(SessionMeta.self, from: data) else { return [] }
-        return meta.markers ?? []
+    var meta: SessionMeta? {
+        guard let data = try? Data(contentsOf: file("session.json")) else { return nil }
+        return try? JSONDecoder().decode(SessionMeta.self, from: data)
     }
-}
 
-struct Marker: Codable, Hashable {
-    var type: String   // cut_prev = מחק את המשפט האחרון, mark = סימון
-    var time: Double
-}
-
-struct SessionMeta: Codable {
-    var markers: [Marker]?
+    var markers: [Marker] { meta?.markers ?? [] }
+    var sceneChanges: [SceneEvent] { meta?.sceneChanges ?? [] }
 }
 
 struct Cut: Codable, Hashable {
     var start: Double
     var end: Double
-    var source: String? = nil   // nil = ידני, voice, marker, claude, claude-auto
+    var source: String? = nil   // nil = ידני, voice, marker, claude, claude-auto, ai, ai-auto, ai-director
+    var reason: String? = nil   // הסבר קצר מה-AI למה החלק נחתך
+    var accepted: Bool = true
+
+    enum CodingKeys: String, CodingKey {
+        case start, end, source, reason, accepted
+    }
+
+    init(start: Double, end: Double, source: String? = nil, reason: String? = nil, accepted: Bool = true) {
+        self.start = start
+        self.end = end
+        self.source = source
+        self.reason = reason
+        self.accepted = accepted
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        start = try c.decode(Double.self, forKey: .start)
+        end = try c.decode(Double.self, forKey: .end)
+        source = try c.decodeIfPresent(String.self, forKey: .source)
+        reason = try c.decodeIfPresent(String.self, forKey: .reason)
+        accepted = try c.decodeIfPresent(Bool.self, forKey: .accepted) ?? true
+    }
+}
+
+struct ChapterMark: Identifiable, Codable, Equatable, Hashable {
+    var id: String = UUID().uuidString
+    var start: Double
+    var title: String
+
+    enum CodingKeys: String, CodingKey {
+        case id, start, title
+    }
+
+    init(id: String = UUID().uuidString, start: Double, title: String) {
+        self.id = id
+        self.start = start
+        self.title = title
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
+        start = try c.decode(Double.self, forKey: .start)
+        title = try c.decode(String.self, forKey: .title)
+    }
+}
+
+struct SocialClip: Identifiable, Codable, Equatable, Hashable {
+    var id: String = UUID().uuidString
+    var kind: String = "social"       // "social" (30-60s Reels/TikTok/Shorts) | "story" (10-25s Stories)
+    var title: String = ""
+    var hook: String = ""
+    var reason: String = ""
+    var start: Double = 0
+    var end: Double = 30
+    var score: Int = 85
+    var layout: String = "split"      // "split" | "podcast"
+    var captionStyle: String = "graffiti"
+    var outputFile: String? = nil     // e.g. "clips/social_1.mp4"
+
+    enum CodingKeys: String, CodingKey {
+        case id, kind, title, hook, reason, start, end, score, layout
+        case captionStyle = "caption_style"
+        case outputFile = "output_file"
+    }
+
+    var duration: Double { max(0, end - start) }
+
+    init(
+        id: String = UUID().uuidString,
+        kind: String = "social",
+        title: String = "",
+        hook: String = "",
+        reason: String = "",
+        start: Double = 0,
+        end: Double = 30,
+        score: Int = 85,
+        layout: String = "split",
+        captionStyle: String = "graffiti",
+        outputFile: String? = nil
+    ) {
+        self.id = id
+        self.kind = kind
+        self.title = title
+        self.hook = hook
+        self.reason = reason
+        self.start = start
+        self.end = end
+        self.score = score
+        self.layout = layout
+        self.captionStyle = captionStyle
+        self.outputFile = outputFile
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
+        kind = try c.decodeIfPresent(String.self, forKey: .kind) ?? "social"
+        title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""
+        hook = try c.decodeIfPresent(String.self, forKey: .hook) ?? ""
+        reason = try c.decodeIfPresent(String.self, forKey: .reason) ?? ""
+        start = try c.decodeIfPresent(Double.self, forKey: .start) ?? 0
+        end = try c.decodeIfPresent(Double.self, forKey: .end) ?? 30
+        score = try c.decodeIfPresent(Int.self, forKey: .score) ?? 85
+        layout = try c.decodeIfPresent(String.self, forKey: .layout) ?? "split"
+        captionStyle = try c.decodeIfPresent(String.self, forKey: .captionStyle) ?? "graffiti"
+        outputFile = try c.decodeIfPresent(String.self, forKey: .outputFile)
+    }
 }
 
 /// הגדרות עריכה של הקלטה. נשמר ב edit.json ומנוע העיבוד קורא אותו.
 struct EditState: Codable, Equatable {
     var layout = "loom"
+    var stageTheme = "midnight"
+    var camShape = "circle"
+    var screenPadding = 0.0
+    var screenRadius = 18.0
+    var fps = 30
+    var includeSystemAudio = true
+    var sfxEnabled = true
+    var aiProvider = "claude"
+
     var lang = "he"
     var captions = true
     var captionStyle = "graffiti"
@@ -60,10 +445,15 @@ struct EditState: Codable, Equatable {
     var claudeAuto = false
     var camX = 0.86
     var camY = 0.78
-    var camSize = 0.26
+    var camSize = 0.25
     var trimStart = 0.0
     var trimEnd: Double? = nil
     var cuts: [Cut] = []
+    var animations: [OverlayAnimation] = []
+    var sceneChanges: [SceneEvent] = []
+    var chapters: [ChapterMark] = []
+    var clips: [SocialClip] = []
+    var aiSummary: String? = nil
     var intro: String? = nil
     var outro: String? = nil
     var logo: String? = nil
@@ -71,17 +461,30 @@ struct EditState: Codable, Equatable {
     var logoSize = 0.12
     var logoOpacity = 0.85
     var background = "none"
+    var backgroundBlur = 0.65
+    var backgroundPreset = "ocean"
     var backgroundImage: String? = nil
 
     enum CodingKeys: String, CodingKey {
-        case layout, lang, captions, enhance, cuts, intro, outro, logo, background
+        case layout, lang, captions, enhance, cuts, animations, chapters, clips, intro, outro, logo, background, fps
+        case stageTheme = "stage_theme"
+        case camShape = "cam_shape"
+        case screenPadding = "screen_padding"
+        case screenRadius = "screen_radius"
+        case includeSystemAudio = "include_system_audio"
+        case sfxEnabled = "sfx_enabled"
+        case aiProvider = "ai_provider"
+        case aiSummary = "ai_summary"
         case captionStyle = "caption_style"
         case removeSilence = "remove_silence"
         case voiceCommands = "voice_commands"
         case claudeAuto = "claude_auto"
         case camX = "cam_x", camY = "cam_y", camSize = "cam_size"
         case trimStart = "trim_start", trimEnd = "trim_end"
+        case sceneChanges = "scene_changes"
         case logoPos = "logo_pos", logoSize = "logo_size", logoOpacity = "logo_opacity"
+        case backgroundBlur = "background_blur"
+        case backgroundPreset = "background_preset"
         case backgroundImage = "background_image"
     }
 
@@ -91,6 +494,14 @@ struct EditState: Codable, Equatable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         var e = EditState()
         e.layout = try c.decodeIfPresent(String.self, forKey: .layout) ?? e.layout
+        e.stageTheme = try c.decodeIfPresent(String.self, forKey: .stageTheme) ?? e.stageTheme
+        e.camShape = try c.decodeIfPresent(String.self, forKey: .camShape) ?? e.camShape
+        e.screenPadding = try c.decodeIfPresent(Double.self, forKey: .screenPadding) ?? e.screenPadding
+        e.screenRadius = try c.decodeIfPresent(Double.self, forKey: .screenRadius) ?? e.screenRadius
+        e.fps = try c.decodeIfPresent(Int.self, forKey: .fps) ?? e.fps
+        e.includeSystemAudio = try c.decodeIfPresent(Bool.self, forKey: .includeSystemAudio) ?? e.includeSystemAudio
+        e.sfxEnabled = try c.decodeIfPresent(Bool.self, forKey: .sfxEnabled) ?? e.sfxEnabled
+        e.aiProvider = try c.decodeIfPresent(String.self, forKey: .aiProvider) ?? e.aiProvider
         e.lang = try c.decodeIfPresent(String.self, forKey: .lang) ?? e.lang
         e.captions = try c.decodeIfPresent(Bool.self, forKey: .captions) ?? e.captions
         e.captionStyle = try c.decodeIfPresent(String.self, forKey: .captionStyle) ?? e.captionStyle
@@ -104,6 +515,11 @@ struct EditState: Codable, Equatable {
         e.trimStart = try c.decodeIfPresent(Double.self, forKey: .trimStart) ?? e.trimStart
         e.trimEnd = try c.decodeIfPresent(Double.self, forKey: .trimEnd)
         e.cuts = try c.decodeIfPresent([Cut].self, forKey: .cuts) ?? e.cuts
+        e.animations = try c.decodeIfPresent([OverlayAnimation].self, forKey: .animations) ?? e.animations
+        e.sceneChanges = try c.decodeIfPresent([SceneEvent].self, forKey: .sceneChanges) ?? e.sceneChanges
+        e.chapters = try c.decodeIfPresent([ChapterMark].self, forKey: .chapters) ?? e.chapters
+        e.clips = try c.decodeIfPresent([SocialClip].self, forKey: .clips) ?? e.clips
+        e.aiSummary = try c.decodeIfPresent(String.self, forKey: .aiSummary)
         e.intro = try c.decodeIfPresent(String.self, forKey: .intro)
         e.outro = try c.decodeIfPresent(String.self, forKey: .outro)
         e.logo = try c.decodeIfPresent(String.self, forKey: .logo)
@@ -111,8 +527,22 @@ struct EditState: Codable, Equatable {
         e.logoSize = try c.decodeIfPresent(Double.self, forKey: .logoSize) ?? e.logoSize
         e.logoOpacity = try c.decodeIfPresent(Double.self, forKey: .logoOpacity) ?? e.logoOpacity
         e.background = try c.decodeIfPresent(String.self, forKey: .background) ?? e.background
+        e.backgroundBlur = try c.decodeIfPresent(Double.self, forKey: .backgroundBlur) ?? e.backgroundBlur
+        e.backgroundPreset = try c.decodeIfPresent(String.self, forKey: .backgroundPreset) ?? e.backgroundPreset
         e.backgroundImage = try c.decodeIfPresent(String.self, forKey: .backgroundImage)
         self = e
+    }
+
+    mutating func apply(preset: TemplatePreset) {
+        layout = preset.layout
+        stageTheme = preset.stageTheme
+        camShape = preset.camShape
+        camX = preset.camX
+        camY = preset.camY
+        camSize = preset.camSize
+        screenPadding = preset.screenPadding
+        screenRadius = preset.screenRadius
+        captionStyle = preset.captionStyle
     }
 
     static func load(_ s: RecSession) -> EditState {
@@ -127,7 +557,9 @@ struct EditState: Codable, Equatable {
         try? enc.encode(self).write(to: s.file("edit.json"))
     }
 
-    var backgroundKey: String { "\(background)|\(backgroundImage ?? "")" }
+    var backgroundKey: String {
+        "\(background)|\(String(format: "%.2f", backgroundBlur))|\(backgroundPreset)|\(backgroundImage ?? "")"
+    }
 }
 
 struct Segment: Codable, Equatable {

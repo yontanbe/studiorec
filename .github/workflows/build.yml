@@ -1,7 +1,7 @@
 name: build-mac
 on:
   push:
-    branches: [main]
+    branches: [main, master]
   workflow_dispatch:
 permissions:
   contents: write
@@ -15,13 +15,18 @@ jobs:
           sw_vers
           xcodebuild -version
           swift --version
+          python3 --version
+      - name: Validate scripts & Python engine
+        run: |
+          bash -n install.sh scripts/install-macos.sh scripts/install-linux.sh scripts/build_app.sh
+          python3 -m py_compile engine/studiorec_engine.py engine/overlay_renderer.py engine/audio_mastering.py engine/studio_web.py
+          python3 engine/studio_web.py --ai-status
       - name: Build app
         run: ./scripts/build_app.sh
       - name: Engine smoke test
         run: |
           brew install ffmpeg-full
-          export PATH=$(brew --prefix ffmpeg-full)/bin:$PATH
-          python3 -m py_compile engine/studiorec_engine.py
+          export PATH="$(brew --prefix ffmpeg-full)/bin:$PATH"
           tests/smoke.sh /tmp/smoke
           cp /tmp/smoke/final_screen.mp4 build/smoke-test.mp4
           ffmpeg -loglevel error -y -i /tmp/smoke/shot_loom.png -i /tmp/smoke/shot_side.png -i /tmp/smoke/shot_podcast.png -filter_complex "[0][1][2]hstack=3" build/smoke-shots.png
@@ -42,4 +47,4 @@ jobs:
           gh release delete latest -y --cleanup-tag || true
           gh release create latest build/StudioRec-mac.zip build/smoke-test.mp4 \
             --title "StudioRec (latest build)" \
-            --notes "Built automatically on macOS from commit ${{ github.sha }}. Unzip, move StudioRec.app to Applications, run install.sh from the repo for the processing engine."
+            --notes "Built automatically on macOS from commit ${{ github.sha }}. Unzip, move StudioRec.app to Applications, or run the one-line installer for macOS, Windows & Linux."

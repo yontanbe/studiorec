@@ -1,33 +1,53 @@
-import SwiftUI
 import AppKit
+import SwiftUI
+import UniformTypeIdentifiers
 
-/// פאנל צף מעל המסך ליד המצלמה: מצב הקלטה, זמן, מד מיקרופון, פקודות מהירות וטלפרומפטר.
-/// StudioRec מוחרג מלכידת המסך, אז הפאנל לא נכנס להקלטה.
 @MainActor
 final class RecordingHUDPanel {
     private var panel: NSPanel?
 
     func show(recorder: Recorder, mic: MicMonitor?) {
         hide()
-        let size = NSSize(width: 640, height: 300)
-        let p = NSPanel(contentRect: NSRect(origin: .zero, size: size),
-                        styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
-        p.isFloatingPanel = true
-        p.level = .statusBar
-        p.backgroundColor = .clear
-        p.isOpaque = false
-        p.hasShadow = false
-        p.isMovableByWindowBackground = true
-        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        let host = NSHostingView(rootView: RecordingHUD(recorder: recorder, mic: mic ?? MicMonitor()))
-        host.frame = NSRect(origin: .zero, size: size)
-        p.contentView = host
-        if let screen = NSScreen.main {
-            let f = screen.visibleFrame
-            p.setFrameOrigin(NSPoint(x: f.midX - size.width / 2, y: f.maxY - size.height - 8))
+        let width: CGFloat = 680
+        let rect = CGRect(x: 0, y: 0, width: width, height: 86)
+        let panel = HUDWindow(contentRect: rect, styleMask: [.borderless, .nonactivatingPanel],
+                              backing: .buffered, defer: false)
+        panel.isFloatingPanel = true
+        panel.level = .statusBar
+        panel.backgroundColor = .clear
+        panel.isOpaque = false
+        panel.hasShadow = false
+        panel.hidesOnDeactivate = false
+        panel.becomesKeyOnlyIfNeeded = true
+        panel.isMovableByWindowBackground = true
+        panel.sharingType = .none
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+
+        let root = RecordingHUD(recorder: recorder, mic: mic ?? MicMonitor())
+            .frame(width: width)
+            .fixedSize(horizontal: false, vertical: true)
+            .background {
+                GeometryReader { geometry in
+                    Color.clear.preference(key: HUDHeight.self, value: geometry.size.height)
+                }
+            }
+            .onPreferenceChange(HUDHeight.self) { [weak panel] height in
+                guard let panel, height > 0 else { return }
+                let height = ceil(height)
+                let frame = panel.frame
+                guard frame.height != height else { return }
+                panel.setFrame(CGRect(x: frame.minX, y: frame.maxY - height, width: frame.width, height: height),
+                               display: true)
+            }
+        let host = NSHostingView(rootView: root)
+        host.sizingOptions = []
+        host.frame = rect
+        panel.contentView = host
+        if let frame = NSScreen.main?.visibleFrame {
+            panel.setFrameTopLeftPoint(CGPoint(x: frame.midX - width / 2, y: frame.maxY - 8))
         }
-        p.orderFrontRegardless()
-        panel = p
+        self.panel = panel
+        panel.orderFrontRegardless()
     }
 
     func hide() {
@@ -36,77 +56,462 @@ final class RecordingHUDPanel {
     }
 }
 
+private final class HUDWindow: NSPanel {
+    override var canBecomeKey: Bool { true }
+}
+
+private struct HUDHeight: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
+    }
+}
+
+@MainActor
 struct RecordingHUD: View {
     @ObservedObject var recorder: Recorder
     @ObservedObject var mic: MicMonitor
 
-    var body: some View {
-        VStack(spacing: 10) {
-            HStack(spacing: 10) {
-                Circle()
-                    .fill(recorder.isPaused ? Color.orange : Color.red)
-                    .frame(width: 12, height: 12)
-                    .shadow(color: .red, radius: recorder.isPaused ? 0 : 6)
-                Text(recorder.isPaused ? tr("מושהה", "PAUSED") : "REC")
-                    .font(.headline.weight(.heavy))
-                Text(timeString(recorder.elapsed))
-                    .font(.title3.monospacedDigit().weight(.semibold))
-                VStack(alignment: .leading, spacing: 2) {
-                    LevelMeter(level: mic.level).frame(width: 110, height: 8)
-                    Text(mic.level > 0.08 ? tr("שומע אותך", "Hearing you") : tr("שקט", "Silent"))
-                        .font(.system(size: 9))
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
-                hudButton(recorder.isPaused ? "play.fill" : "pause.fill",
-                          tr("השהה או המשך", "Pause or resume")) { Task { await recorder.togglePause() } }
-                hudButton("scissors", tr("מחק את המשפט האחרון", "Cut the last sentence")) { recorder.addMarker("cut_prev") }
-                hudButton("bookmark.fill", tr("סימנייה", "Bookmark")) { recorder.addMarker("mark") }
-                hudButton("text.alignleft", tr("טלפרומפטר", "Teleprompter")) { recorder.showPrompter.toggle() }
-                hudButton("stop.fill", tr("עצור הקלטה", "Stop recording"), tint: .red) { Task { await recorder.stop() } }
-            }
+    @AppStorage("uiLang") private var uiLang = "he"
+    @AppStorage("hudPanelOpacity") private var hudOpacity: Double = 0.90
+    @AppStorage("hudCompactMode") private var isCompact: Bool = false
+    @AppStorage("hudTalkingPoints") private var talkingPoints: String = ""
 
-            if recorder.showPrompter && !recorder.script.isEmpty {
-                Teleprompter(text: recorder.script, offset: recorder.prompterOffset, fontSize: recorder.prompterFontSize)
-                    .frame(height: 150)
-                HStack(spacing: 12) {
-                    Button { recorder.prompterRunning.toggle() } label: {
-                        Image(systemName: recorder.prompterRunning ? "pause.circle" : "play.circle")
-                    }
-                    Button { recorder.prompterOffset = 0 } label: { Image(systemName: "backward.end") }
-                    Image(systemName: "tortoise").font(.caption)
-                    Slider(value: $recorder.prompterSpeed, in: 0.2...4).frame(width: 140)
-                    Image(systemName: "hare").font(.caption)
-                    Spacer()
-                    Button { recorder.prompterFontSize = max(16, recorder.prompterFontSize - 2) } label: { Image(systemName: "textformat.size.smaller") }
-                    Button { recorder.prompterFontSize = min(48, recorder.prompterFontSize + 2) } label: { Image(systemName: "textformat.size.larger") }
-                }
-                .buttonStyle(.borderless)
-                .font(.callout)
-            }
+    @State private var showBackground = false
+    @State private var showNotes = false
 
-            if let f = recorder.flash {
-                Text(f).font(.caption.weight(.semibold)).foregroundStyle(.yellow)
-            }
-        }
-        .padding(14)
-        .background(.black.opacity(0.8), in: RoundedRectangle(cornerRadius: 18))
-        .foregroundStyle(.white)
-        .environment(\.colorScheme, .dark)
-        .environment(\.layoutDirection, L.isEnglish ? .leftToRight : .rightToLeft)
-        .frame(maxHeight: .infinity, alignment: .top)
+    private var isEn: Bool { uiLang == "en" }
+    private var clampedOpacity: Double { min(0.98, max(0.70, hudOpacity)) }
+
+    private func t(_ he: String, _ en: String) -> String {
+        isEn ? en : he
     }
 
-    private func hudButton(_ icon: String, _ help: String, tint: Color = .white, _ action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: icon)
-                .font(.system(size: 15, weight: .semibold))
-                .frame(width: 30, height: 30)
-                .background(.white.opacity(0.12), in: Circle())
-                .foregroundStyle(tint)
+    var body: some View {
+        VStack(spacing: isCompact ? 6 : 9) {
+            if isCompact {
+                compactBar
+            } else {
+                utilityTopStrip
+                mainControlsRow
+                if showNotes { notesControls }
+                if showBackground { backgroundControls }
+                if recorder.showPrompter && !recorder.script.isEmpty { prompterControls }
+            }
+
+            if let flash = recorder.flash {
+                Text(flash)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.yellow)
+            }
         }
-        .buttonStyle(.plain)
-        .help(help)
+        .padding(.horizontal, 12)
+        .padding(.vertical, isCompact ? 9 : 11)
+        .background(
+            Color(red: 0.05, green: 0.055, blue: 0.075).opacity(clampedOpacity),
+            in: RoundedRectangle(cornerRadius: 18)
+        )
+        .overlay {
+            RoundedRectangle(cornerRadius: 18)
+                .strokeBorder(.white.opacity(0.16), lineWidth: 1)
+        }
+        .foregroundStyle(.white)
+        .environment(\.colorScheme, .dark)
+        .environment(\.layoutDirection, isEn ? .leftToRight : .rightToLeft)
+    }
+
+    // MARK: - Top Reassurance & Appearance Strip
+
+    private var utilityTopStrip: some View {
+        HStack(spacing: 10) {
+            invisibleBadge(compact: false)
+
+            Spacer(minLength: 8)
+
+            // Panel Opacity Slider (70% - 98%) so slides behind HUD stay visible
+            HStack(spacing: 6) {
+                Image(systemName: "circle.lefthalf.filled")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.72))
+                Slider(value: $hudOpacity, in: 0.70...0.98)
+                    .frame(width: 82)
+                    .controlSize(.mini)
+                    .accessibilityLabel(t("שקיפות פאנל", "HUD opacity"))
+                Text("\(Int((clampedOpacity * 100).rounded()))%")
+                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(.white.opacity(0.75))
+                    .frame(width: 30, alignment: .trailing)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(.white.opacity(0.06), in: Capsule())
+            .help(t("שקיפות הפאנל (70%–98%) כדי לראות מצגת מאחוריו", "Panel opacity (70%–98%) to see slides behind it"))
+
+            Button {
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    isCompact = true
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "rectangle.compress.vertical")
+                        .font(.system(size: 10, weight: .semibold))
+                    Text(t("מצב קומפקטי", "Compact"))
+                        .font(.system(size: 10, weight: .semibold))
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3.5)
+                .background(.white.opacity(0.08), in: Capsule())
+                .foregroundStyle(.white.opacity(0.85))
+            }
+            .buttonStyle(.plain)
+            .help(t("כווץ לפס קומפקטי מינימלי", "Collapse to compact recording bar"))
+        }
+    }
+
+    private func invisibleBadge(compact: Bool) -> some View {
+        HStack(spacing: 5) {
+            Image(systemName: "eye.slash.fill")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(.mint)
+            Text(compact
+                 ? t("לא מוקלט", "Not recorded")
+                 : t("גלוי רק לך · לא מוקלט", "Only you see this · Not recorded"))
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(.white.opacity(0.90))
+                .fixedSize()
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 3.5)
+        .background(Color.mint.opacity(0.14), in: Capsule())
+        .overlay(
+            Capsule().strokeBorder(Color.mint.opacity(0.32), lineWidth: 0.8)
+        )
+        .help(t("חלון זה מוחרג ברמת מערכת ההפעלה (sharingType = .none) ואינו מופיע בהקלטה",
+                "Excluded at OS & ScreenCaptureKit level (sharingType = .none) — never recorded"))
+    }
+
+    // MARK: - Main & Compact Controls
+
+    private var mainControlsRow: some View {
+        HStack(spacing: 9) {
+            recordingBadge
+            Text(timeString(recorder.elapsed))
+                .font(.title3.monospacedDigit().weight(.semibold))
+            VStack(alignment: .leading, spacing: 3) {
+                LevelMeter(level: mic.level).frame(width: 86, height: 6)
+                Text(micLabel)
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(recorder.isCapturingMicAudio ? Color.mint : Color.secondary)
+                    .fixedSize()
+            }
+            Spacer(minLength: 4)
+            hudButton(recorder.isPaused ? "play.fill" : "pause.fill",
+                      recorder.isPaused ? t("המשך", "Resume") : t("השהה", "Pause")) {
+                Task { await recorder.togglePause() }
+            }
+            .disabled(recorder.transitioning)
+            hudButton("scissors", t("מחק את המשפט האחרון", "Cut the last sentence")) { recorder.addMarker("cut_prev") }
+            hudButton("bookmark.fill", t("סימנייה", "Bookmark")) { recorder.addMarker("mark") }
+            hudButton("list.bullet.rectangle", t("נקודות דיבור והערות", "Quick talking points"), selected: showNotes) {
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    showNotes.toggle()
+                }
+            }
+            hudButton("text.alignleft", t("טלפרומפטר", "Teleprompter"),
+                      selected: recorder.showPrompter && !recorder.script.isEmpty) {
+                if recorder.script.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    recorder.showFlash(t("אין תסריט בטלפרומפטר — פתח נקודות דיבור", "No script loaded — open Quick Talking Points"))
+                } else {
+                    recorder.showPrompter.toggle()
+                }
+            }
+            hudButton("person.crop.rectangle", t("רקע חי", "Live background"), selected: showBackground) {
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    showBackground.toggle()
+                }
+            }
+            sceneMenu
+            hudButton("stop.fill", t("עצור הקלטה", "Stop recording"), tint: .red) { Task { await recorder.stop() } }
+        }
+    }
+
+    private var compactBar: some View {
+        HStack(spacing: 9) {
+            recordingBadge
+            Text(timeString(recorder.elapsed))
+                .font(.headline.monospacedDigit().weight(.semibold))
+            LevelMeter(level: mic.level)
+                .frame(width: 54, height: 5)
+            invisibleBadge(compact: true)
+
+            Spacer(minLength: 4)
+
+            hudButton(recorder.isPaused ? "play.fill" : "pause.fill",
+                      recorder.isPaused ? t("המשך", "Resume") : t("השהה", "Pause")) {
+                Task { await recorder.togglePause() }
+            }
+            .disabled(recorder.transitioning)
+            hudButton("scissors", t("מחק את המשפט האחרון", "Cut the last sentence")) { recorder.addMarker("cut_prev") }
+            hudButton("bookmark.fill", t("סימנייה", "Bookmark")) { recorder.addMarker("mark") }
+            hudButton("list.bullet.rectangle", t("נקודות דיבור", "Quick talking points"), selected: showNotes) {
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    isCompact = false
+                    showNotes = true
+                }
+            }
+            hudButton("rectangle.expand.vertical", t("הרחב פאנל אולפן", "Expand full studio HUD")) {
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    isCompact = false
+                }
+            }
+            hudButton("stop.fill", t("עצור הקלטה", "Stop recording"), tint: .red) { Task { await recorder.stop() } }
+        }
+    }
+
+    // MARK: - Quick Talking-Points / Notes Drawer
+
+    private var notesControls: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 8) {
+                Label(t("נקודות דיבור והערות מהירות", "Quick Talking Points & Notes"), systemImage: "list.bullet.rectangle")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.white.opacity(0.9))
+
+                Spacer()
+
+                Button {
+                    appendBulletPoint()
+                } label: {
+                    Label(t("הוסף נקודה", "+ Bullet"), systemImage: "plus")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3.5)
+                        .background(.white.opacity(0.10), in: Capsule())
+                }
+                .buttonStyle(.plain)
+
+                if !talkingPoints.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Button {
+                        talkingPoints = ""
+                    } label: {
+                        Text(t("נקה", "Clear"))
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3.5)
+                            .background(.white.opacity(0.06), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                Button {
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        showNotes = false
+                    }
+                } label: {
+                    Image(systemName: "chevron.up")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .padding(4)
+                }
+                .buttonStyle(.plain)
+                .help(t("הסתר נקודות דיבור", "Collapse talking points"))
+            }
+
+            ZStack(alignment: .topLeading) {
+                if talkingPoints.isEmpty {
+                    Text(t("רשום כאן ראשי פרקים או נקודות לשיחה ליד המצלמה (גלוי רק לך)...",
+                           "Jot quick bullet points or cues right next to your webcam (only visible to you)..."))
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(.white.opacity(0.38))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
+                        .allowsHitTesting(false)
+                }
+
+                TextEditor(text: $talkingPoints)
+                    .font(.system(size: 13))
+                    .scrollContentBackground(.hidden)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 4)
+                    .frame(height: 92)
+            }
+            .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10)
+                    .strokeBorder(.white.opacity(0.10), lineWidth: 1)
+            )
+        }
+        .padding(.top, 2)
+    }
+
+    private func appendBulletPoint() {
+        let trimmed = talkingPoints.trimmingCharacters(in: .newlines)
+        if trimmed.isEmpty {
+            talkingPoints = "• "
+        } else {
+            talkingPoints = trimmed + "\n• "
+        }
+    }
+
+    private var micLabel: String {
+        if recorder.isCapturingMicAudio { return t("מקליט קול", "Mic Live") }
+        return recorder.isPaused ? t("מיקרופון מושהה", "Mic Paused") : t("ממתין למיקרופון", "Waiting for Mic")
+    }
+
+    private var recordingBadge: some View {
+        HStack(spacing: 5) {
+            TimelineView(.animation(minimumInterval: 1.0 / 24, paused: recorder.isPaused || recorder.transitioning)) { context in
+                let pulse = 0.7 + 0.3 * cos(context.date.timeIntervalSinceReferenceDate * 4)
+                Circle()
+                    .fill(recorder.isPaused ? Color.orange : .red)
+                    .opacity(recorder.isPaused ? 1 : pulse)
+                    .frame(width: 9, height: 9)
+            }
+            Text(recorder.isPaused ? t("מושהה", "PAUSED") : "REC")
+                .font(.caption.weight(.heavy))
+                .fixedSize()
+        }
+    }
+
+    private var sceneMenu: some View {
+        Menu {
+            ForEach(TemplatePreset.builtIn.filter { ["loom", "studio", "present", "podcast", "screen"].contains($0.layout) }) { preset in
+                Button {
+                    recorder.switchLiveLayout(preset.layout)
+                } label: {
+                    Label(preset.displayName, systemImage: recorder.activeLayout == preset.layout ? "checkmark" : preset.icon)
+                }
+            }
+        } label: {
+            buttonImage("square.stack", tint: .white, selected: false)
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help(t("החלף סצנה חיה", "Switch live scene"))
+        .accessibilityLabel(t("החלף סצנה חיה", "Switch live scene"))
+    }
+
+    private var backgroundControls: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 5) {
+                ForEach(BackgroundMode.allCases) { mode in
+                    Button {
+                        if mode == .image, recorder.liveBackground.imagePath == nil {
+                            chooseBackgroundImage()
+                        } else {
+                            editBackground { $0.mode = mode }
+                        }
+                    } label: {
+                        Label(mode.label, systemImage: mode.icon)
+                            .font(.system(size: 11, weight: .medium))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 6)
+                            .background(.white.opacity(mode == recorder.liveBackground.mode ? 0.25 : 0.09),
+                                        in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+                Spacer(minLength: 0)
+            }
+
+            switch recorder.liveBackground.mode {
+            case .blur:
+                HStack(spacing: 8) {
+                    Text(t("עוצמת טשטוש", "Blur strength")).font(.caption)
+                    Slider(value: Binding(
+                        get: { recorder.liveBackground.blurStrength },
+                        set: { value in editBackground { $0.blurStrength = value } }
+                    ), in: 0.15...1)
+                    .frame(width: 160)
+                    .accessibilityLabel(t("עוצמת טשטוש", "Blur strength"))
+                }
+            case .gradient:
+                Picker(t("גרדיאנט", "Gradient"), selection: Binding(
+                    get: { recorder.liveBackground.gradientPreset },
+                    set: { value in editBackground { $0.gradientPreset = value } }
+                )) {
+                    Text(t("חצות", "Midnight")).tag("midnight")
+                    Text(t("אוקיינוס", "Ocean")).tag("ocean")
+                    Text(t("שקיעה", "Sunset")).tag("sunset")
+                    Text(t("אזמרגד", "Emerald")).tag("emerald")
+                    Text(t("סגול", "Purple")).tag("purple")
+                }
+                .pickerStyle(.segmented)
+            case .image:
+                Button(t("בחר תמונה", "Choose image"), action: chooseBackgroundImage)
+                    .font(.caption)
+            default:
+                EmptyView()
+            }
+        }
+    }
+
+    private var prompterControls: some View {
+        VStack(spacing: 7) {
+            Teleprompter(text: recorder.script, offset: recorder.prompterOffset, fontSize: recorder.prompterFontSize)
+                .frame(height: 150)
+            HStack(spacing: 12) {
+                hudButton(recorder.prompterRunning ? "pause.circle" : "play.circle",
+                          recorder.prompterRunning ? t("השהה גלילה", "Pause scrolling") : t("הפעל גלילה", "Start scrolling")) {
+                    recorder.prompterRunning.toggle()
+                }
+                hudButton("backward.end", t("לתחילת התסריט", "Return to script start")) { recorder.prompterOffset = 0 }
+                Slider(value: $recorder.prompterSpeed, in: 0.2...4) {
+                    Text(t("מהירות גלילה", "Scroll speed"))
+                }
+                .labelsHidden()
+                .frame(width: 130)
+                Spacer()
+                hudButton("textformat.size.smaller", t("הקטן טקסט", "Smaller text")) {
+                    recorder.prompterFontSize = max(16, recorder.prompterFontSize - 2)
+                }
+                hudButton("textformat.size.larger", t("הגדל טקסט", "Larger text")) {
+                    recorder.prompterFontSize = min(48, recorder.prompterFontSize + 2)
+                }
+            }
+        }
+    }
+
+    private func editBackground(_ edit: (inout BackgroundConfig) -> Void) {
+        var config = recorder.liveBackground
+        edit(&config)
+        recorder.updateLiveBackground(config)
+    }
+
+    private func chooseBackgroundImage() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.image]
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        NSApp.activate(ignoringOtherApps: true)
+        panel.begin { response in
+            guard response == .OK, let url = panel.url else { return }
+            Task { @MainActor in
+                editBackground {
+                    $0.imagePath = url.path
+                    $0.mode = .image
+                }
+            }
+        }
+    }
+
+    private func hudButton(_ icon: String, _ help: String, tint: Color = .white, selected: Bool = false,
+                           _ action: @escaping () -> Void) -> some View {
+        Button(action: action) { buttonImage(icon, tint: tint, selected: selected) }
+            .buttonStyle(.plain)
+            .help(help)
+            .accessibilityLabel(help)
+    }
+
+    private func buttonImage(_ icon: String, tint: Color, selected: Bool) -> some View {
+        Image(systemName: icon)
+            .font(.system(size: 13, weight: .semibold))
+            .frame(width: 29, height: 29)
+            .background(.white.opacity(selected ? 0.25 : 0.12), in: Circle())
+            .foregroundStyle(tint)
     }
 }
 
@@ -116,20 +521,23 @@ struct Teleprompter: View {
     let fontSize: CGFloat
 
     var body: some View {
-        GeometryReader { g in
+        GeometryReader { geometry in
+            let readingLine = geometry.size.height * 0.3
             Text(text)
                 .font(.system(size: fontSize, weight: .semibold))
                 .multilineTextAlignment(.center)
                 .lineSpacing(6)
-                .frame(width: g.size.width)
+                .frame(width: geometry.size.width)
                 .fixedSize(horizontal: false, vertical: true)
-                .offset(y: g.size.height * 0.3 - offset)
+                .offset(y: readingLine - offset)
                 .animation(.linear(duration: 0.2), value: offset)
+            Rectangle()
+                .fill(.yellow.opacity(0.5))
+                .frame(height: 1)
+                .offset(y: readingLine - 4)
+                .accessibilityHidden(true)
         }
         .clipped()
-        .overlay(alignment: .top) {
-            Rectangle().fill(.yellow.opacity(0.5)).frame(height: 2).offset(y: 150 * 0.3 - 4)
-        }
     }
 }
 
@@ -137,15 +545,17 @@ struct LevelMeter: View {
     let level: Float
 
     var body: some View {
-        GeometryReader { g in
+        GeometryReader { geometry in
+            let fillWidth = geometry.size.width * CGFloat(min(1, max(0, level)))
             ZStack(alignment: .leading) {
                 Capsule().fill(.white.opacity(0.15))
-                Capsule()
-                    .fill(LinearGradient(colors: [.green, .green, .yellow, .red], startPoint: .leading, endPoint: .trailing))
-                    .frame(width: g.size.width * CGFloat(level))
-                    .mask(Capsule().frame(width: g.size.width))
+                LinearGradient(colors: [.green, .green, .yellow, .red], startPoint: .leading, endPoint: .trailing)
+                    .mask(alignment: .leading) { Rectangle().frame(width: fillWidth) }
+                    .clipShape(Capsule())
             }
         }
         .environment(\.layoutDirection, .leftToRight)
+        .accessibilityLabel(tr("עוצמת מיקרופון", "Microphone level"))
+        .accessibilityValue("\(Int(min(1, max(0, level)) * 100))%")
     }
 }

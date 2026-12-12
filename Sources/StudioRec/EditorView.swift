@@ -3,7 +3,7 @@ import AVFoundation
 import AppKit
 import UniformTypeIdentifiers
 
-// MARK: נגן
+// MARK: - נגן תצוגה מקדימה
 
 final class PlayerNSView: NSView {
     let playerLayer = AVPlayerLayer()
@@ -31,7 +31,7 @@ struct PlayerView: NSViewRepresentable {
     }
 }
 
-/// מסך ומיקרופון בנגן אחד, מצלמה בנגן מסונכרן. דילוג אוטומטי על קטעים שנחתכו.
+/// מסך ומיקרופון בנגן אחד, מצלמה בנגן מסונכרן. תומך במעבר A/B בין סאונד אולפן למקור ובדילוג אוטומטי על חיתוכים.
 @MainActor
 final class PreviewModel: ObservableObject {
     let main = AVPlayer()
@@ -39,25 +39,41 @@ final class PreviewModel: ObservableObject {
     @Published var time = 0.0
     @Published var duration = 0.0
     @Published var playing = false
+    @Published var useStudioAudio = true
     var cuts: [Cut] = []
     var trimStart = 0.0
     var trimEnd: Double?
     private var observer: Any?
 
-    func load(_ s: RecSession, useBackground: Bool) async {
+    func load(
+        _ s: RecSession,
+        useBackground: Bool,
+        useStudioAudio: Bool? = nil,
+        includeSystemAudio: Bool = true
+    ) async {
+        let targetStudio = useStudioAudio ?? self.useStudioAudio
+        self.useStudioAudio = targetStudio
         pause()
+
         let comp = AVMutableComposition()
         let screen = AVURLAsset(url: s.file("screen.mov"))
-        let audio = AVURLAsset(url: s.has("mic_clean.wav") ? s.file("mic_clean.wav") : s.file("mic.wav"))
+        let micName = (targetStudio && s.has("mic_clean.wav")) ? "mic_clean.wav" : "mic.wav"
+        let audio = AVURLAsset(url: s.file(micName))
         var dur = 0.0
         do {
-            if s.has("screen.mov"), let v = try await screen.loadTracks(withMediaType: .video).first {
+            if s.has("screen.mov") {
                 let vd = try await screen.load(.duration)
-                let t = comp.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid)
-                try t?.insertTimeRange(CMTimeRange(start: .zero, duration: vd), of: v, at: .zero)
-                dur = max(dur, vd.seconds)
+                if let v = try await screen.loadTracks(withMediaType: .video).first {
+                    let t = comp.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid)
+                    try t?.insertTimeRange(CMTimeRange(start: .zero, duration: vd), of: v, at: .zero)
+                    dur = max(dur, vd.seconds)
+                }
+                if includeSystemAudio, let sysA = try await screen.loadTracks(withMediaType: .audio).first {
+                    let t = comp.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid)
+                    try t?.insertTimeRange(CMTimeRange(start: .zero, duration: vd), of: sysA, at: .zero)
+                }
             }
-            if (s.has("mic.wav") || s.has("mic_clean.wav")), let a = try await audio.loadTracks(withMediaType: .audio).first {
+            if s.has(micName), let a = try await audio.loadTracks(withMediaType: .audio).first {
                 let ad = try await audio.load(.duration)
                 let t = comp.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid)
                 try t?.insertTimeRange(CMTimeRange(start: .zero, duration: ad), of: a, at: .zero)
@@ -66,15 +82,22 @@ final class PreviewModel: ObservableObject {
         } catch {
             print("preview load error", error)
         }
-        duration = dur
-        main.replaceCurrentItem(with: AVPlayerItem(asset: comp))
+
         let camFile = (useBackground && s.has("camera_bg.mov")) ? "camera_bg.mov" : "camera.mov"
         if s.has(camFile) {
-            cam.replaceCurrentItem(with: AVPlayerItem(url: s.file(camFile)))
+            let camAsset = AVURLAsset(url: s.file(camFile))
+            if let cd = try? await camAsset.load(.duration), cd.seconds.isFinite {
+                dur = max(dur, cd.seconds)
+            }
+            cam.replaceCurrentItem(with: AVPlayerItem(asset: camAsset))
             cam.isMuted = true
         } else {
             cam.replaceCurrentItem(with: nil)
         }
+
+        duration = dur
+        main.replaceCurrentItem(with: AVPlayerItem(asset: comp))
+
         if let o = observer { main.removeTimeObserver(o) }
         observer = main.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.05, preferredTimescale: 600), queue: .main) { [weak self] t in
             MainActor.assumeIsolated { self?.tick(t.seconds) }
@@ -83,11 +106,12 @@ final class PreviewModel: ObservableObject {
     }
 
     private func tick(_ t: Double) {
+        guard t.isFinite else { return }
         time = t
         guard playing else { return }
         if t < trimStart - 0.05 {
             seek(trimStart)
-        } else if let c = cuts.first(where: { t >= $0.start && t < $0.end - 0.03 }) {
+        } else if let c = cuts.first(where: { $0.accepted && t >= $0.start && t < $0.end - 0.03 }) {
             seek(c.end)
         } else if let e = trimEnd, t >= e {
             pause()
@@ -97,19 +121,26 @@ final class PreviewModel: ObservableObject {
     }
 
     func seek(_ t: Double) {
-        let ct = CMTime(seconds: max(0, t), preferredTimescale: 600)
+        let clamped = max(0, duration > 0 ? min(t, duration) : t)
+        let ct = CMTime(seconds: clamped, preferredTimescale: 600)
         main.seek(to: ct, toleranceBefore: .zero, toleranceAfter: .zero)
         cam.seek(to: ct, toleranceBefore: .zero, toleranceAfter: .zero)
-        time = t
+        time = clamped
     }
 
     func toggle() {
-        if playing { pause() } else {
-            cam.seek(to: main.currentTime(), toleranceBefore: .zero, toleranceAfter: .zero)
-            main.play()
-            cam.play()
-            playing = true
+        if playing {
+            pause()
+        } else {
+            play()
         }
+    }
+
+    func play() {
+        cam.seek(to: main.currentTime(), toleranceBefore: .zero, toleranceAfter: .zero)
+        main.play()
+        cam.play()
+        playing = true
     }
 
     func pause() {
@@ -119,20 +150,40 @@ final class PreviewModel: ObservableObject {
     }
 }
 
-// MARK: העורך
+// MARK: - העורך
 
 struct EditorView: View {
     let session: RecSession
     @EnvironmentObject var engine: EngineRunner
+    @EnvironmentObject var aiAuth: AIAuthManager
+
     @StateObject private var preview = PreviewModel()
     @State private var edit = EditState()
     @State private var segments: [Segment] = []
     @State private var markIn: Double? = nil
     @State private var loaded = false
-    @State private var claudeInstruction = ""
+    @State private var aiInstruction = ""
     @State private var showLog = false
+    @State private var showAIAuth = false
+    @State private var showMagicStudio = false
+
+    @State private var customPresets: [TemplatePreset] = []
+    @State private var showSavePreset = false
+    @State private var newPresetName = ""
+    @State private var expandedAnimationID: String? = nil
+    @State private var hadCleanAudio = false
 
     private var hasCam: Bool { session.has("camera.mov") }
+    private var hasScreen: Bool { session.has("screen.mov") }
+    private var hasCleanAudio: Bool { session.has("mic_clean.wav") }
+
+    private var activeProvider: AIProviderKind {
+        AIProviderKind(rawValue: edit.aiProvider) ?? aiAuth.selectedProvider
+    }
+
+    private var allPresets: [TemplatePreset] {
+        TemplatePreset.builtIn + customPresets
+    }
 
     var body: some View {
         HSplitView {
@@ -140,25 +191,45 @@ struct EditorView: View {
                 header
                 stage
                 transport
-                TimelineBar(duration: preview.duration, time: preview.time, edit: edit,
-                            segments: segments, markers: session.markers, markIn: markIn) { preview.seek($0) }
-                claudeBar
+                TimelineBar(
+                    duration: preview.duration,
+                    time: preview.time,
+                    edit: edit,
+                    segments: segments,
+                    markers: session.markers,
+                    markIn: markIn
+                ) { preview.seek($0) }
+                aiBar
             }
             .padding(16)
             .frame(minWidth: 560, maxWidth: .infinity)
 
-            transcriptPanel.frame(minWidth: 280, idealWidth: 340, maxWidth: 460)
-            inspector.frame(minWidth: 280, idealWidth: 310, maxWidth: 380)
+            transcriptPanel
+                .frame(minWidth: 270, idealWidth: 330, maxWidth: 440)
+
+            inspector
+                .frame(minWidth: 300, idealWidth: 340, maxWidth: 420)
         }
         .task {
-            edit = EditState.load(session)
+            customPresets = TemplatePreset.loadCustom()
+            var loadedEdit = EditState.load(session)
+            if AIProviderKind(rawValue: loadedEdit.aiProvider) == nil {
+                loadedEdit.aiProvider = aiAuth.selectedProvider.rawValue
+            }
+            edit = loadedEdit
             segments = Segments.load(session)
+            hadCleanAudio = hasCleanAudio
             syncPreviewState()
             loaded = true
             if session.needsPrepare {
                 engine.run("prepare", session: session)
             } else {
-                await preview.load(session, useBackground: edit.background != "none")
+                await preview.load(
+                    session,
+                    useBackground: edit.background != "none",
+                    useStudioAudio: hasCleanAudio,
+                    includeSystemAudio: edit.includeSystemAudio
+                )
             }
         }
         .onChange(of: edit) { _, e in
@@ -166,158 +237,187 @@ struct EditorView: View {
             e.save(session)
             syncPreviewState()
         }
+        .onChange(of: edit.includeSystemAudio) { _, inc in
+            guard loaded else { return }
+            Task { await reloadPreviewPreservingTime(includeSystemAudio: inc) }
+        }
         .onChange(of: engine.running) { _, running in
             guard !running else { return }
             loaded = false
             edit = EditState.load(session)
             segments = Segments.load(session)
+            let newlyClean = !hadCleanAudio && hasCleanAudio
+            hadCleanAudio = hasCleanAudio
             syncPreviewState()
             loaded = true
-            Task { await preview.load(session, useBackground: edit.background != "none") }
+            Task {
+                await preview.load(
+                    session,
+                    useBackground: edit.background != "none",
+                    useStudioAudio: newlyClean ? true : preview.useStudioAudio,
+                    includeSystemAudio: edit.includeSystemAudio
+                )
+            }
         }
         .onDisappear { preview.pause() }
+        .sheet(isPresented: $showAIAuth) {
+            AIAuthSheet()
+                .environmentObject(aiAuth)
+        }
+        .sheet(isPresented: $showMagicStudio) {
+            AIMagicStudioView(
+                preview: preview,
+                edit: $edit,
+                segments: $segments,
+                session: session
+            )
+            .environmentObject(engine)
+            .environmentObject(aiAuth)
+        }
     }
 
     private func syncPreviewState() {
-        preview.cuts = edit.cuts
+        preview.cuts = edit.cuts.filter(\.accepted)
         preview.trimStart = edit.trimStart
         preview.trimEnd = edit.trimEnd
     }
 
-    // MARK: כותרת
+    private func saveAndRun(
+        _ cmd: String,
+        useEdit: Bool = false,
+        provider: AIProviderKind? = nil,
+        args: [String] = []
+    ) {
+        if session.has("edit.json") {
+            edit.save(session)
+        }
+        engine.run(cmd, session: session, edit: useEdit ? edit : nil, provider: provider, args: args)
+    }
+
+    private func reloadPreviewPreservingTime(
+        useStudioAudio: Bool? = nil,
+        includeSystemAudio: Bool? = nil
+    ) async {
+        let savedTime = preview.time
+        let wasPlaying = preview.playing
+        await preview.load(
+            session,
+            useBackground: edit.background != "none",
+            useStudioAudio: useStudioAudio ?? preview.useStudioAudio,
+            includeSystemAudio: includeSystemAudio ?? edit.includeSystemAudio
+        )
+        preview.seek(savedTime)
+        if wasPlaying { preview.play() }
+    }
+
+    // MARK: - כותרת
 
     private var header: some View {
-        HStack {
+        HStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(session.title).font(.title2.bold())
                 Text(statusLine).font(.caption).foregroundStyle(.secondary)
             }
             Spacer()
+            magicStudioLauncherButton(compact: false)
             Button {
                 NSWorkspace.shared.activateFileViewerSelecting([session.url])
-            } label: { Label(tr("תיקייה", "Folder"), systemImage: "folder") }
+            } label: {
+                Label(tr("תיקייה", "Folder"), systemImage: "folder")
+            }
         }
     }
 
+    private func magicStudioLauncherButton(compact: Bool) -> some View {
+        Button {
+            showMagicStudio = true
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "sparkles.tv.fill")
+                    .font(compact ? .caption : .callout)
+                Text(tr("✨ אולפן קסם AI (פרמייר + 3+3 קליפים)", "✨ Open AI Magic Studio"))
+                    .font(compact ? .caption.weight(.bold) : .callout.weight(.bold))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(.white)
+            .padding(.horizontal, compact ? 12 : 14)
+            .padding(.vertical, compact ? 6 : 7)
+            .background(
+                LinearGradient(
+                    colors: [Color(red: 0.50, green: 0.22, blue: 0.96), Color(red: 0.94, green: 0.28, blue: 0.56)],
+                    startPoint: .leading,
+                    endPoint: .trailing
+                ),
+                in: Capsule()
+            )
+            .overlay(Capsule().stroke(.white.opacity(0.28), lineWidth: 1))
+            .shadow(color: Color(red: 0.66, green: 0.24, blue: 0.94).opacity(0.5), radius: 9, y: 2)
+        }
+        .buttonStyle(.plain)
+        .help(tr("פתח את חלון העריכה והקליפים המתקדם בסגנון Premiere", "Open Premiere-style AI Magic Studio & 3+3 Clips"))
+    }
+
     private var statusLine: String {
-        var parts = [tr("מסך", "Screen")]
+        var parts: [String] = []
+        if hasScreen { parts.append(tr("מסך", "Screen")) }
         if hasCam { parts.append(tr("מצלמה", "Camera")) }
         parts.append(tr("מיקרופון", "Mic"))
-        if session.has("mic_clean.wav") { parts.append(tr("סאונד אולפן", "Studio audio")) }
+        if hasCleanAudio { parts.append(tr("סאונד אולפן", "Studio audio")) }
         if !segments.isEmpty { parts.append(tr("תמלול", "Transcript")) }
-        if !edit.cuts.isEmpty { parts.append(tr("\(edit.cuts.count) חיתוכים", "\(edit.cuts.count) cuts")) }
+        let acceptedCuts = edit.cuts.filter(\.accepted)
+        if !acceptedCuts.isEmpty { parts.append(tr("\(acceptedCuts.count) חיתוכים", "\(acceptedCuts.count) cuts")) }
+        if !edit.animations.isEmpty { parts.append(tr("\(edit.animations.count) אנימציות", "\(edit.animations.count) animations")) }
+        if !edit.clips.isEmpty { parts.append(tr("\(edit.clips.count) קליפים", "\(edit.clips.count) clips")) }
         if session.has("final.mp4") { parts.append(tr("סרטון מוכן", "Video ready")) }
         return parts.joined(separator: " · ")
     }
 
-    // MARK: במה
-
-    private var stageAspect: CGFloat { edit.layout == "split" ? 9.0 / 16.0 : 16.0 / 9.0 }
+    // MARK: - במה + אנימציות חיות
 
     private var stage: some View {
-        GeometryReader { geo in
-            let size = fit(stageAspect, in: geo.size)
-            stageContent(size)
-                .frame(width: size.width, height: size.height)
-                .clipShape(RoundedRectangle(cornerRadius: 12))
-                .overlay(RoundedRectangle(cornerRadius: 12).stroke(.white.opacity(0.08)))
-                .frame(width: geo.size.width, height: geo.size.height)
-        }
-        .environment(\.layoutDirection, .leftToRight)
-        .frame(minHeight: 340)
-    }
-
-    @ViewBuilder
-    private func stageContent(_ size: CGSize) -> some View {
-        ZStack(alignment: .topLeading) {
-            Color(red: 0.06, green: 0.06, blue: 0.08)
-            switch edit.layout {
-            case "podcast":
-                PlayerView(player: hasCam ? preview.cam : preview.main, fill: hasCam)
-            case "split":
-                VStack(spacing: 0) {
-                    PlayerView(player: preview.main).frame(height: size.height / 2)
-                    PlayerView(player: preview.cam, fill: true).frame(height: size.height / 2)
-                }
-            case "side":
-                HStack(spacing: 0) {
-                    PlayerView(player: preview.main).frame(width: size.width / 2)
-                    PlayerView(player: preview.cam, fill: true).frame(width: size.width / 2)
-                }
-            case "screen":
-                PlayerView(player: preview.main)
-            default:
-                PlayerView(player: preview.main)
-                if hasCam {
-                    let d = edit.camSize * size.height
-                    PlayerView(player: preview.cam, fill: true)
-                        .frame(width: d, height: d)
-                        .clipShape(Circle())
-                        .overlay(Circle().stroke(.white, lineWidth: 3))
-                        .shadow(radius: 10)
-                        .position(x: edit.camX * size.width, y: edit.camY * size.height)
-                        .gesture(
-                            DragGesture(coordinateSpace: .named("stage")).onChanged { v in
-                                edit.camX = min(max(v.location.x / size.width, 0.05), 0.95)
-                                edit.camY = min(max(v.location.y / size.height, 0.05), 0.95)
-                            }
-                        )
-                        .help(tr("גרור את הבועה", "Drag the bubble"))
-                }
-            }
-            if let path = edit.logo, let img = NSImage(contentsOfFile: path) {
-                logoView(img, size)
-            }
-            if edit.captions, let text = currentCaption {
-                CaptionPreview(text: text, style: edit.captionStyle, scale: size.height / 1080)
-                    .frame(width: size.width * 0.9)
-                    .position(x: size.width / 2, y: size.height * (edit.layout == "split" ? 0.86 : 0.88))
-                    .allowsHitTesting(false)
-            }
-        }
-        .coordinateSpace(name: "stage")
-    }
-
-    private func logoView(_ img: NSImage, _ size: CGSize) -> some View {
-        let h = edit.logoSize * size.height
-        let w = img.size.height > 0 ? h * img.size.width / img.size.height : h
-        let m = 0.035 * size.height
-        let x = edit.logoPos.hasSuffix("l") ? m + w / 2 : size.width - m - w / 2
-        let y = edit.logoPos.hasPrefix("t") ? m + h / 2 : size.height - m - h / 2
-        return Image(nsImage: img)
-            .resizable()
-            .frame(width: w, height: h)
-            .opacity(edit.logoOpacity)
-            .position(x: x, y: y)
-            .allowsHitTesting(false)
-    }
-
-    private func fit(_ aspect: CGFloat, in s: CGSize) -> CGSize {
-        let w = min(s.width, s.height * aspect)
-        return CGSize(width: w, height: w / aspect)
+        StageMonitorView(
+            preview: preview,
+            edit: $edit,
+            segments: segments,
+            hasCam: hasCam,
+            hasScreen: hasScreen
+        )
+        .frame(minHeight: 330)
     }
 
     private var currentIndex: Int? {
         segments.firstIndex { preview.time >= $0.start && preview.time < $0.end }
     }
 
-    private var currentCaption: String? {
-        guard let i = currentIndex, !isCut(segments[i]) else { return nil }
-        return segments[i].text
-    }
-
-    // MARK: שליטה
+    // MARK: - שליטה + Studio Audio A/B
 
     private var transport: some View {
         HStack(spacing: 10) {
             Button { preview.toggle() } label: {
-                Image(systemName: preview.playing ? "pause.circle.fill" : "play.circle.fill").font(.system(size: 30))
+                Image(systemName: preview.playing ? "pause.circle.fill" : "play.circle.fill")
+                    .font(.system(size: 30))
             }
             .buttonStyle(.borderless)
 
             Text("\(timeString(preview.time)) / \(timeString(preview.duration))")
                 .monospacedDigit()
                 .environment(\.layoutDirection, .leftToRight)
+
+            if hasCleanAudio {
+                Picker("", selection: Binding(
+                    get: { preview.useStudioAudio },
+                    set: { next in
+                        Task { await reloadPreviewPreservingTime(useStudioAudio: next) }
+                    }
+                )) {
+                    Text(tr("אולפן", "Studio")).tag(true)
+                    Text(tr("מקור", "Original")).tag(false)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 145)
+                .help(tr("השווה A/B בין סאונד אולפני מעובד לבין המיקרופון המקורי", "A/B compare processed Studio audio vs Original mic"))
+            }
 
             Spacer()
 
@@ -334,8 +434,18 @@ struct EditorView: View {
                 Button(tr("סמן חיתוך", "Mark cut")) { markIn = preview.time }
             }
             Menu(tr("אפס", "Reset")) {
-                Button(tr("רק חיתוכים ידניים", "Manual cuts only")) { edit.cuts.removeAll { $0.source == nil } }
-                Button(tr("חיתוכים של Claude", "Claude cuts")) { edit.cuts.removeAll { $0.source?.hasPrefix("claude") == true } }
+                Button(tr("רק חיתוכים ידניים", "Manual cuts only")) {
+                    edit.cuts.removeAll { $0.source == nil }
+                }
+                Button(tr("חיתוכים של AI", "AI cuts")) {
+                    edit.cuts.removeAll {
+                        let src = $0.source ?? ""
+                        return src.hasPrefix("claude") || src.hasPrefix("ai")
+                    }
+                }
+                Button(tr("אנימציות של AI", "AI animations")) {
+                    edit.animations.removeAll { $0.source == "ai" }
+                }
                 Button(tr("הכל, כולל התחלה וסוף", "Everything incl. start and end")) {
                     edit.cuts = []
                     edit.trimStart = 0
@@ -354,60 +464,145 @@ struct EditorView: View {
         edit.cuts.sort { $0.start < $1.start }
     }
 
-    // MARK: עריכה עם Claude
+    // MARK: - 4-Provider AI Bar (כמו T3 Code)
 
-    private var claudeBar: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
+    private var aiBar: some View {
+        let p = activeProvider
+        let st = aiAuth.status(for: p)
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
                 Image(systemName: "sparkles").foregroundStyle(.orange)
-                Text(tr("עריכה עם Claude", "Edit with Claude")).font(.headline)
+                Text(tr("עורך ואנימטור AI", "AI Editor & Animator")).font(.headline)
+
                 Spacer()
-                Text(tr("רץ על Claude Code במחשב שלך", "Runs on Claude Code on your Mac")).font(.caption).foregroundStyle(.secondary)
-            }
-            HStack {
-                TextField(tr("למשל: תמחק את החלק על המחיר, תוריד גמגומים, תקצר את הפתיחה",
-                             "e.g. remove the part about pricing, drop the stumbles, tighten the intro"),
-                          text: $claudeInstruction, axis: .vertical)
-                    .textFieldStyle(.roundedBorder)
-                    .lineLimit(1...3)
-                    .onSubmit(runClaude)
-                Button(tr("בצע", "Apply"), action: runClaude)
-                    .buttonStyle(.borderedProminent)
-                    .disabled(claudeInstruction.trimmingCharacters(in: .whitespaces).isEmpty)
-            }
-            HStack {
+
+                magicStudioLauncherButton(compact: true)
+
+                // בורר 4 כלי ה-AI עם נקודת סטטוס
+                Menu {
+                    ForEach(AIProviderKind.allCases) { kind in
+                        let kst = aiAuth.status(for: kind)
+                        Button {
+                            aiAuth.select(kind)
+                            edit.aiProvider = kind.rawValue
+                        } label: {
+                            HStack {
+                                Image(systemName: kst.authenticated ? "checkmark.circle.fill" : (kst.installed ? "exclamationmark.circle" : "circle.dashed"))
+                                Text(kind.displayName)
+                            }
+                        }
+                    }
+                    Divider()
+                    Button {
+                        showAIAuth = true
+                    } label: {
+                        Label(tr("נהל חיבורים והתחברות...", "Manage connections & sign in..."), systemImage: "person.badge.key")
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(st.authenticated ? Color.green : (st.installed ? Color.orange : Color.gray))
+                            .frame(width: 8, height: 8)
+                        Image(systemName: p.icon)
+                            .font(.caption)
+                        Text(p.displayName)
+                            .font(.caption.weight(.semibold))
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 9))
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(.white.opacity(0.09), in: Capsule())
+                    .overlay(Capsule().stroke(.white.opacity(0.12)))
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+
                 Button {
-                    engine.run("claude", session: session, args: ["--auto"])
-                } label: { Label(tr("ניקוי אוטומטי: טייקים חוזרים, גמגומים, מילוי", "Auto clean: retakes, stumbles, filler"), systemImage: "wand.and.stars") }
+                    showAIAuth = true
+                } label: {
+                    Image(systemName: "gearshape.fill")
+                        .font(.caption)
+                        .padding(6)
+                        .background(.white.opacity(0.08), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .help(tr("חיבורי AI (\(aiAuth.connectedCount)/4 מחוברים)", "AI Connections (\(aiAuth.connectedCount)/4 connected)"))
+            }
+
+            HStack {
+                TextField(
+                    tr("למשל: תמחק את החלק על המחיר, תוריד גמגומים, תקצר את הפתיחה",
+                       "e.g. remove the part about pricing, drop the stumbles, tighten the intro"),
+                    text: $aiInstruction,
+                    axis: .vertical
+                )
+                .textFieldStyle(.roundedBorder)
+                .lineLimit(1...3)
+                .onSubmit(runAIEdit)
+
+                Button(tr("בצע", "Apply"), action: runAIEdit)
+                    .buttonStyle(.borderedProminent)
+                    .disabled(engine.running || segments.isEmpty || aiInstruction.trimmingCharacters(in: .whitespaces).isEmpty)
+            }
+            .disabled(engine.running || segments.isEmpty)
+
+            HStack(spacing: 10) {
+                Button {
+                    saveAndRun("ai_edit", provider: p, args: ["--auto"])
+                } label: {
+                    Label(tr("נקה גמגומים וטייקים", "Clean Stumbles & Retakes"), systemImage: "wand.and.stars")
+                }
+                .disabled(engine.running || segments.isEmpty)
+
+                Button {
+                    saveAndRun("ai_animate", provider: p)
+                } label: {
+                    Label(tr("הצע אנימציות למצגת", "Auto Presentation Animations"), systemImage: "sparkles.rectangle.stack")
+                }
+                .disabled(engine.running || segments.isEmpty)
+
                 Toggle(tr("פקודות קוליות (קלוד מחק)", "Voice commands (Claude delete)"), isOn: $edit.voiceCommands)
                     .toggleStyle(.checkbox)
+
                 Spacer()
-                if segments.isEmpty {
-                    Text(tr("צריך תמלול קודם", "Needs a transcript first")).font(.caption).foregroundStyle(.orange)
+
+                if engine.running {
+                    Button(tr("עצור", "Stop")) { engine.cancel() }
+                        .buttonStyle(.bordered)
+                        .tint(.red)
+                } else if segments.isEmpty {
+                    Text(tr("צריך תמלול קודם", "Needs a transcript first"))
+                        .font(.caption)
+                        .foregroundStyle(.orange)
                 }
             }
             .font(.callout)
         }
         .padding(12)
         .background(.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
-        .disabled(engine.running || segments.isEmpty)
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(.orange.opacity(0.18)))
     }
 
-    private func runClaude() {
-        let text = claudeInstruction.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return }
-        engine.run("claude", session: session, args: ["--instruction", text])
-        claudeInstruction = ""
+    private func runAIEdit() {
+        let text = aiInstruction.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, !segments.isEmpty, !engine.running else { return }
+        saveAndRun("ai_edit", provider: activeProvider, args: ["--instruction", text])
+        aiInstruction = ""
     }
 
-    // MARK: תמלול
+    // MARK: - תמלול
 
     private var transcriptPanel: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Text(tr("תמלול", "Transcript")).font(.headline)
                 Spacer()
-                Text(tr("\(segments.count) קטעים", "\(segments.count) segments")).font(.caption).foregroundStyle(.secondary)
+                Text(tr("\(segments.count) קטעים", "\(segments.count) segments"))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
             Text(tr("לחץ על זמן כדי לקפוץ. מספריים מוחקים קטע. אפשר לתקן טקסט והכתוביות יתעדכנו.",
                     "Click a time to jump. Scissors cut a segment. Edit text and captions update."))
@@ -415,8 +610,11 @@ struct EditorView: View {
                 .foregroundStyle(.secondary)
 
             if segments.isEmpty {
-                ContentUnavailableView(tr("אין עדיין תמלול", "No transcript yet"), systemImage: "text.bubble",
-                                       description: Text(tr("לחץ תמלל בחלונית הפעולות", "Click Transcribe in Actions")))
+                ContentUnavailableView(
+                    tr("אין עדיין תמלול", "No transcript yet"),
+                    systemImage: "text.bubble",
+                    description: Text(tr("לחץ תמלל בחלונית הפעולות", "Click Transcribe in Actions"))
+                )
             } else {
                 ScrollViewReader { proxy in
                     List {
@@ -426,7 +624,9 @@ struct EditorView: View {
                     }
                     .listStyle(.plain)
                     .onChange(of: currentIndex) { _, idx in
-                        if preview.playing, let idx { withAnimation { proxy.scrollTo(idx, anchor: .center) } }
+                        if preview.playing, let idx {
+                            withAnimation { proxy.scrollTo(idx, anchor: .center) }
+                        }
                     }
                 }
             }
@@ -454,8 +654,11 @@ struct EditorView: View {
                 .strikethrough(cut != nil)
                 .foregroundStyle(cut != nil ? .secondary : .primary)
             if let c = cut, let src = c.source {
-                Text(sourceLabel(src)).font(.system(size: 9)).padding(.horizontal, 4)
+                Text(cutSourceDisplayName(src))
+                    .font(.system(size: 9))
+                    .padding(.horizontal, 4)
                     .background(.orange.opacity(0.25), in: Capsule())
+                    .help(c.reason ?? "")
             }
             Button { toggleCut(s) } label: {
                 Image(systemName: cut != nil ? "arrow.uturn.backward" : "scissors")
@@ -467,199 +670,906 @@ struct EditorView: View {
         .listRowBackground(active ? Color.accentColor.opacity(0.2) : Color.clear)
     }
 
-    private func sourceLabel(_ s: String) -> String {
-        switch s {
-        case "voice": return tr("קול", "voice")
-        case "marker": return tr("פאנל", "panel")
-        case "claude", "claude-auto": return "Claude"
-        default: return s
-        }
+    private func cutFor(_ s: Segment) -> Cut? {
+        edit.cuts.first { $0.accepted && $0.start <= s.start + 0.05 && $0.end >= s.end - 0.05 }
     }
 
-    private func cutFor(_ s: Segment) -> Cut? {
-        edit.cuts.first { $0.start <= s.start + 0.05 && $0.end >= s.end - 0.05 }
+    private func anyCutIndex(for s: Segment) -> Int? {
+        edit.cuts.firstIndex { $0.start <= s.start + 0.05 && $0.end >= s.end - 0.05 }
     }
 
     private func isCut(_ s: Segment) -> Bool { cutFor(s) != nil }
 
     private func toggleCut(_ s: Segment) {
-        if let c = cutFor(s), let idx = edit.cuts.firstIndex(of: c) {
-            edit.cuts.remove(at: idx)
+        if let idx = anyCutIndex(for: s) {
+            if edit.cuts[idx].accepted {
+                if edit.cuts[idx].source == nil {
+                    edit.cuts.remove(at: idx)
+                } else {
+                    edit.cuts[idx].accepted = false
+                }
+            } else {
+                edit.cuts[idx].accepted = true
+            }
         } else {
             addCut(s.start, s.end)
         }
     }
 
-    // MARK: הגדרות ופעולות
-
-    private let templates: [(id: String, he: String, en: String, icon: String)] = [
-        ("loom", "עיגול", "Bubble", "circle.circle"),
-        ("side", "חצי חצי", "Half and half", "rectangle.split.2x1"),
-        ("split", "מפוצל 9:16", "Vertical 9:16", "rectangle.split.1x2"),
-        ("podcast", "פודקאסט", "Podcast", "person.crop.rectangle"),
-        ("screen", "רק מסך", "Screen only", "display")
-    ]
+    // MARK: - Inspector
 
     private var inspector: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                card(tr("תבנית", "Template")) {
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 80))], spacing: 8) {
-                        ForEach(templates, id: \.id) { t in
-                            Button { edit.layout = t.id } label: {
-                                VStack(spacing: 4) {
-                                    Image(systemName: t.icon).font(.title3)
-                                    Text(tr(t.he, t.en)).font(.caption2)
-                                }
-                                .frame(maxWidth: .infinity, minHeight: 48)
-                                .background(edit.layout == t.id ? Color.accentColor.opacity(0.35) : Color.white.opacity(0.06),
-                                            in: RoundedRectangle(cornerRadius: 8))
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                    if edit.layout == "loom" && hasCam {
-                        Text(tr("גודל העיגול", "Bubble size")).font(.caption)
-                        Slider(value: $edit.camSize, in: 0.12...0.5)
-                        HStack {
-                            Text(tr("מיקום", "Position")).font(.caption)
-                            Spacer()
-                            posButton("arrow.down.left", 0.14, 0.78)
-                            posButton("arrow.down", 0.5, 0.78)
-                            posButton("arrow.down.right", 0.86, 0.78)
-                            posButton("arrow.up.right", 0.86, 0.22)
-                        }
-                    }
-                }
-
-                card(tr("רקע מאחוריך", "Background behind you")) {
-                    Picker("", selection: $edit.background) {
-                        Text(tr("רגיל", "None")).tag("none")
-                        Text(tr("טשטוש", "Blur")).tag("blur")
-                        Text(tr("תמונה", "Image")).tag("image")
-                    }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-                    if edit.background == "image" {
-                        Button(edit.backgroundImage == nil ? tr("בחר תמונת רקע", "Choose background image")
-                                                           : URL(fileURLWithPath: edit.backgroundImage!).lastPathComponent) {
-                            if let p = pickFile([.image]) { edit.backgroundImage = p }
-                        }
-                    }
-                    if edit.background != "none" {
-                        Text(tr("מחושב בייצוא עם Vision של אפל, מקומית", "Processed on export with Apple Vision, locally"))
-                            .font(.caption2).foregroundStyle(.secondary)
-                    }
-                }
-
-                card(tr("לוגו", "Logo")) {
-                    HStack {
-                        Button(edit.logo == nil ? tr("הוסף לוגו (PNG שקוף)", "Add logo (transparent PNG)")
-                                                : URL(fileURLWithPath: edit.logo!).lastPathComponent) {
-                            if let p = pickFile([.png, .image]) { edit.logo = p }
-                        }
-                        if edit.logo != nil {
-                            Button { edit.logo = nil } label: { Image(systemName: "xmark.circle") }.buttonStyle(.borderless)
-                        }
-                    }
-                    if edit.logo != nil {
-                        Picker(tr("פינה", "Corner"), selection: $edit.logoPos) {
-                            Text("↖").tag("tl"); Text("↗").tag("tr"); Text("↙").tag("bl"); Text("↘").tag("br")
-                        }
-                        .pickerStyle(.segmented)
-                        Text(tr("גודל", "Size")).font(.caption)
-                        Slider(value: $edit.logoSize, in: 0.05...0.3)
-                        Text(tr("שקיפות", "Opacity")).font(.caption)
-                        Slider(value: $edit.logoOpacity, in: 0.2...1)
-                    }
-                }
-
-                card(tr("כתוביות", "Captions")) {
-                    Toggle(tr("לצרוב כתוביות", "Burn in captions"), isOn: $edit.captions)
-                    Picker(tr("סגנון", "Style"), selection: $edit.captionStyle) {
-                        Text(tr("גרפיטי", "Graffiti")).tag("graffiti")
-                        Text(tr("קופסה", "Box")).tag("box")
-                        Text(tr("נקי", "Clean")).tag("clean")
-                    }
-                    .pickerStyle(.segmented)
-                    Picker(tr("שפת דיבור", "Spoken language"), selection: $edit.lang) {
-                        Text("עברית").tag("he")
-                        Text("English").tag("en")
-                    }
-                    .pickerStyle(.segmented)
-                }
-
-                card(tr("סאונד ועריכה", "Audio and editing")) {
-                    Toggle(tr("סאונד פודקאסט אולפני", "Studio podcast sound"), isOn: $edit.enhance)
-                    Toggle(tr("הסרת שתיקות ארוכות", "Remove long silences"), isOn: $edit.removeSilence)
-                    Toggle(tr("ניקוי אוטומטי של Claude בכל ייצוא", "Claude auto clean on every export"), isOn: $edit.claudeAuto)
-                    if edit.trimStart > 0 {
-                        Text(tr("השקט בהתחלה נחתך: \(String(format: "%.1f", edit.trimStart)) שניות",
-                                "Leading silence trimmed: \(String(format: "%.1f", edit.trimStart))s"))
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                }
-
-                card(tr("פעולות", "Actions")) {
-                    Button {
-                        engine.run("all", session: session, edit: edit)
-                    } label: {
-                        Label(tr("הכל בלחיצה: נקה, תמלל, ערוך, ייצא", "One click: clean, transcribe, edit, export"),
-                              systemImage: "wand.and.stars")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.large)
-
-                    HStack {
-                        Button(tr("נקה סאונד", "Clean audio")) { engine.run("enhance", session: session) }
-                        Button(tr("תמלל", "Transcribe")) { engine.run("transcribe", session: session) }
-                        Button(tr("ייצא", "Export")) { engine.run("render", session: session, edit: edit) }
-                    }
-                    .frame(maxWidth: .infinity)
-                }
-                .disabled(engine.running)
-
-                if engine.running || !engine.log.isEmpty {
-                    card(tr("מצב", "Status")) {
-                        HStack {
-                            if engine.running { ProgressView().controlSize(.small) }
-                            Text(engine.step)
-                            Spacer()
-                            Button(showLog ? tr("הסתר", "Hide") : tr("לוג", "Log")) { showLog.toggle() }
-                                .buttonStyle(.borderless).font(.caption)
-                        }
-                        if showLog || !engine.lastOK {
-                            ScrollView {
-                                Text(engine.log.suffix(80).joined(separator: "\n"))
-                                    .font(.system(size: 10, design: .monospaced))
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .textSelection(.enabled)
-                            }
-                            .frame(height: 150)
-                            .padding(6)
-                            .background(.black.opacity(0.35), in: RoundedRectangle(cornerRadius: 6))
-                            .environment(\.layoutDirection, .leftToRight)
-                        }
-                    }
-                }
-
-                if session.has("final.mp4") && !engine.running {
-                    card(tr("סרטון מוכן", "Video ready")) {
-                        Button {
-                            NSWorkspace.shared.open(session.file("final.mp4"))
-                        } label: { Label(tr("פתח סרטון", "Open video"), systemImage: "play.rectangle.fill").frame(maxWidth: .infinity) }
-                        .buttonStyle(.borderedProminent)
-                        .tint(.green)
-                        Button(tr("הצג בפיינדר", "Show in Finder")) {
-                            NSWorkspace.shared.activateFileViewerSelecting([session.file("final.mp4")])
-                        }
-                    }
-                }
+                templateAndStageCard
+                socialClipsCard
+                animationsCard
+                backgroundCard
+                brandingIntroOutroCard
+                captionsCard
+                audioAndEditingCard
+                actionsCard
+                statusAndLogCard
+                readyVideoCard
             }
             .padding(14)
         }
     }
+
+    // MARK: Social & Story Clips (3+3) Card
+
+    private var socialClipsCard: some View {
+        let socialCount = edit.clips.filter { $0.kind == "social" }.count
+        let storyCount = edit.clips.filter { $0.kind == "story" }.count
+        let renderedCount = edit.clips.filter { session.resolvedClipURL($0) != nil }.count
+
+        return card(tr("קליפים לרשתות וסטורי (3+3)", "Social & Story Clips (3+3)")) {
+            HStack(spacing: 8) {
+                clipCountBadge(
+                    title: tr("רשתות", "Social"),
+                    count: "\(socialCount)/3",
+                    color: .yellow
+                )
+                clipCountBadge(
+                    title: tr("סטורי", "Stories"),
+                    count: "\(storyCount)/3",
+                    color: .pink
+                )
+                clipCountBadge(
+                    title: tr("מוכנים", "Rendered"),
+                    count: "\(renderedCount)/6",
+                    color: .green
+                )
+            }
+
+            if !edit.clips.isEmpty {
+                VStack(spacing: 4) {
+                    ForEach(edit.clips.prefix(3)) { clip in
+                        let hasFile = session.resolvedClipURL(clip) != nil
+                        HStack(spacing: 6) {
+                            Circle()
+                                .fill(clip.kind == "story" ? Color.pink : Color.yellow)
+                                .frame(width: 6, height: 6)
+                            Text(clip.title.isEmpty ? clip.id : clip.title)
+                                .font(.caption2)
+                                .lineLimit(1)
+                            Spacer()
+                            Text("\(clip.score)")
+                                .font(.system(size: 10, weight: .bold).monospacedDigit())
+                                .foregroundStyle(.secondary)
+                            if hasFile {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .font(.caption2)
+                                    .foregroundStyle(.green)
+                            }
+                        }
+                    }
+                    if edit.clips.count > 3 {
+                        Text(tr("+ עוד \(edit.clips.count - 3) באולפן הקסם", "+ \(edit.clips.count - 3) more in Magic Studio"))
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+                .padding(8)
+                .background(.black.opacity(0.22), in: RoundedRectangle(cornerRadius: 8))
+            }
+
+            HStack(spacing: 6) {
+                Button {
+                    saveAndRun("ai_clips", provider: activeProvider)
+                } label: {
+                    Label(tr("בחר 3+3 קליפים", "Pick 3+3 Clips"), systemImage: "film.stack")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(engine.running || segments.isEmpty)
+
+                Button {
+                    saveAndRun("render_clips", useEdit: true)
+                } label: {
+                    Label(tr("ייצא 6 קליפים", "Render All 6"), systemImage: "square.and.arrow.up")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(engine.running || edit.clips.isEmpty)
+            }
+
+            Button {
+                showMagicStudio = true
+            } label: {
+                Label(tr("פתח אולפן קסם AI", "Open Magic Studio"), systemImage: "sparkles.tv.fill")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(.purple)
+            .controlSize(.small)
+        }
+    }
+
+    private func clipCountBadge(title: String, count: String, color: Color) -> some View {
+        VStack(spacing: 2) {
+            Text(count)
+                .font(.caption.bold().monospacedDigit())
+                .foregroundStyle(color)
+            Text(title)
+                .font(.system(size: 10))
+                .foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 6)
+        .background(color.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(color.opacity(0.25), lineWidth: 1))
+    }
+
+    // MARK: Template & Stage Card
+
+    private var templateAndStageCard: some View {
+        card(tr("תבנית ובמה", "Templates & Stage")) {
+            HStack {
+                Text(tr("תבניות מוכנות ושמורות", "Built-in & Saved Presets"))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button {
+                    newPresetName = ""
+                    showSavePreset.toggle()
+                } label: {
+                    Label(tr("שמור כתבנית", "Save Preset"), systemImage: "plus.rectangle.on.folder")
+                        .font(.caption)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+            }
+
+            if showSavePreset {
+                HStack(spacing: 6) {
+                    TextField(tr("שם התבנית...", "Preset name..."), text: $newPresetName)
+                        .textFieldStyle(.roundedBorder)
+                        .onSubmit(saveCurrentPreset)
+                    Button(tr("שמור", "Save"), action: saveCurrentPreset)
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                }
+            }
+
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 84), spacing: 6)], spacing: 6) {
+                ForEach(allPresets) { preset in
+                    let active = edit.layout == preset.layout
+                        && edit.stageTheme == preset.stageTheme
+                        && edit.camShape == preset.camShape
+                        && abs(edit.screenPadding - preset.screenPadding) < 0.005
+                    Button {
+                        edit.apply(preset: preset)
+                    } label: {
+                        VStack(spacing: 4) {
+                            Image(systemName: preset.icon)
+                                .font(.callout)
+                            Text(preset.displayName)
+                                .font(.caption2)
+                                .lineLimit(1)
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 46)
+                        .padding(.horizontal, 4)
+                        .background(
+                            active ? Color.accentColor.opacity(0.32) : Color.white.opacity(0.06),
+                            in: RoundedRectangle(cornerRadius: 8)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8)
+                                .stroke(active ? Color.accentColor : Color.clear, lineWidth: 1)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .contextMenu {
+                        if !preset.isBuiltIn {
+                            Button(role: .destructive) {
+                                deleteCustomPreset(preset)
+                            } label: {
+                                Label(tr("מחק תבנית", "Delete Preset"), systemImage: "trash")
+                            }
+                        }
+                    }
+                }
+            }
+
+            Divider().opacity(0.4)
+
+            // צבע רקע הבמה
+            Text(tr("ערכת רקע לבמה", "Stage Backdrop Theme")).font(.caption)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(StageTheme.allCases) { theme in
+                        let selected = edit.stageTheme == theme.rawValue
+                        Button {
+                            edit.stageTheme = theme.rawValue
+                        } label: {
+                            VStack(spacing: 3) {
+                                Circle()
+                                    .fill(LinearGradient(colors: theme.colors, startPoint: .topLeading, endPoint: .bottomTrailing))
+                                    .frame(width: 26, height: 26)
+                                    .overlay(
+                                        Circle().stroke(selected ? Color.white : Color.white.opacity(0.25), lineWidth: selected ? 2.5 : 1)
+                                    )
+                                Text(theme.label)
+                                    .font(.system(size: 9, weight: selected ? .bold : .regular))
+                                    .foregroundStyle(selected ? .white : .secondary)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            // ריווח ופינות מסך
+            HStack {
+                Text(tr("ריווח מסגרת", "Screen Padding")).font(.caption)
+                Spacer()
+                Text("\(Int(edit.screenPadding * 100))%").font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+            }
+            Slider(value: $edit.screenPadding, in: 0.0...0.14)
+
+            HStack {
+                Text(tr("עיגול פינות", "Corner Radius")).font(.caption)
+                Spacer()
+                Text("\(Int(edit.screenRadius)) px").font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+            }
+            Slider(value: $edit.screenRadius, in: 0...44)
+
+            if hasCam && (edit.layout == "loom" || edit.layout == "studio") {
+                Picker(tr("צורת מצלמה", "Camera Shape"), selection: $edit.camShape) {
+                    Text(tr("עיגול", "Circle")).tag("circle")
+                    Text(tr("מרובע מעוגל", "Rounded")).tag("rounded")
+                }
+                .pickerStyle(.segmented)
+
+                HStack {
+                    Text(tr("גודל מצלמה", "Camera Size")).font(.caption)
+                    Spacer()
+                    Text("\(Int(edit.camSize * 100))%").font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+                }
+                Slider(value: $edit.camSize, in: 0.12...0.5)
+
+                HStack {
+                    Text(tr("מיקום", "Position")).font(.caption)
+                    Spacer()
+                    posButton("arrow.down.left", 0.14, 0.78)
+                    posButton("arrow.down", 0.5, 0.78)
+                    posButton("arrow.down.right", 0.86, 0.78)
+                    posButton("arrow.up.right", 0.86, 0.22)
+                }
+            }
+
+            Divider().opacity(0.4)
+
+            HStack {
+                Text(tr("קצב פריימים (FPS)", "Export FPS")).font(.caption)
+                Spacer()
+                Picker("", selection: $edit.fps) {
+                    Text("30 FPS").tag(30)
+                    Text("60 FPS").tag(60)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 150)
+            }
+
+            Toggle(tr("כלול סאונד מערכת (מהמסך)", "Include system audio"), isOn: $edit.includeSystemAudio)
+                .font(.callout)
+        }
+    }
+
+    private func saveCurrentPreset() {
+        let trimmed = newPresetName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let title = trimmed.isEmpty ? tr("תבנית אישית", "Custom Preset") : trimmed
+        let preset = TemplatePreset(
+            id: "custom-\(UUID().uuidString)",
+            nameHe: title,
+            nameEn: title,
+            icon: "star.square.on.square",
+            layout: edit.layout,
+            stageTheme: edit.stageTheme,
+            camShape: edit.camShape,
+            camX: edit.camX,
+            camY: edit.camY,
+            camSize: edit.camSize,
+            screenPadding: edit.screenPadding,
+            screenRadius: edit.screenRadius,
+            captionStyle: edit.captionStyle,
+            isBuiltIn: false
+        )
+        customPresets.append(preset)
+        TemplatePreset.saveCustom(customPresets)
+        showSavePreset = false
+        newPresetName = ""
+    }
+
+    private func deleteCustomPreset(_ preset: TemplatePreset) {
+        customPresets.removeAll { $0.id == preset.id }
+        TemplatePreset.saveCustom(customPresets)
+    }
+
+    // MARK: Presentation Animations Card
+
+    private var animationsCard: some View {
+        card(tr("אנימציות למצגת", "Presentation Animations")) {
+            HStack {
+                Text(tr("הוסף בזמן הנוכחי (\(timeString(preview.time)))", "Add at Playhead (\(timeString(preview.time)))"))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button {
+                    saveAndRun("ai_animate", provider: activeProvider)
+                } label: {
+                    Label(tr("הצע עם AI", "AI Suggest"), systemImage: "sparkles")
+                        .font(.caption2)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+                .disabled(engine.running || segments.isEmpty)
+            }
+
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 90), spacing: 6)], spacing: 6) {
+                addAnimButton("lower_third", "person.text.rectangle", tr("כותרת שם", "Lower Third"))
+                addAnimButton("callout", "lightbulb.fill", tr("הדגשה", "Callout"))
+                addAnimButton("chapter", "bookmark.square.fill", tr("פרק", "Chapter"))
+                addAnimButton("zoom", "plus.magnifyingglass", tr("זום מצגת", "Slide Zoom"))
+                addAnimButton("emoji_pop", "sparkles", tr("פופ אייקון", "Pop Badge"))
+            }
+
+            if edit.animations.isEmpty {
+                Text(tr("עדיין אין אנימציות. הוסף ידנית או לחץ על \"הצע אנימציות למצגת\" למטה.",
+                        "No animations yet. Add manually at the playhead or click AI Suggest."))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            } else {
+                VStack(spacing: 8) {
+                    ForEach(edit.animations) { anim in
+                        if let binding = bindingForAnimation(anim.id) {
+                            animationItemRow(binding)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func addAnimButton(_ type: String, _ icon: String, _ label: String) -> some View {
+        Button {
+            addAnimation(type: type)
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: icon).font(.caption2)
+                Text(label).font(.caption2.weight(.medium)).lineLimit(1)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 6)
+            .padding(.horizontal, 6)
+            .background(.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 7))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func addAnimation(type: String) {
+        let defaultTitle: String
+        let defaultSub: String?
+        let defaultPos: String
+        let defaultAccent: String
+        let defaultDuration: Double
+
+        switch type {
+        case "lower_third":
+            defaultTitle = tr("הדובר", "Presenter Name")
+            defaultSub = tr("תפקיד / נושא", "Role or Topic")
+            defaultPos = "bl"
+            defaultAccent = "#0A84FF"
+            defaultDuration = 4.0
+        case "chapter":
+            defaultTitle = tr("פרק חדש", "New Chapter")
+            defaultSub = tr("נקודת מפתח במצגת", "Key section")
+            defaultPos = "tl"
+            defaultAccent = "#BF5AF2"
+            defaultDuration = 3.5
+        case "zoom":
+            defaultTitle = tr("זום על פרט במצגת", "Slide Focus Zoom")
+            defaultSub = nil
+            defaultPos = "center"
+            defaultAccent = "#30D158"
+            defaultDuration = 3.0
+        case "emoji_pop":
+            defaultTitle = "🔥 " + tr("טיפ חשוב!", "Pro Tip!")
+            defaultSub = nil
+            defaultPos = "tr"
+            defaultAccent = "#FF9F0A"
+            defaultDuration = 2.5
+        default:
+            defaultTitle = tr("תובנה מרכזית", "Key Takeaway")
+            defaultSub = tr("הסבר קצר", "Short highlight")
+            defaultPos = "br"
+            defaultAccent = "#FF3B30"
+            defaultDuration = 3.5
+        }
+
+        let item = OverlayAnimation(
+            id: UUID().uuidString,
+            type: type,
+            start: preview.time,
+            duration: defaultDuration,
+            title: defaultTitle,
+            subtitle: defaultSub,
+            position: defaultPos,
+            accent: defaultAccent,
+            zoomX: 0.5,
+            zoomY: 0.5,
+            zoomScale: 1.20,
+            source: nil
+        )
+        edit.animations.append(item)
+        edit.animations.sort { $0.start < $1.start }
+        expandedAnimationID = item.id
+    }
+
+    private func bindingForAnimation(_ id: String) -> Binding<OverlayAnimation>? {
+        guard edit.animations.contains(where: { $0.id == id }) else { return nil }
+        return Binding(
+            get: { edit.animations.first(where: { $0.id == id }) ?? OverlayAnimation(id: id) },
+            set: { updated in
+                if let idx = edit.animations.firstIndex(where: { $0.id == id }) {
+                    edit.animations[idx] = updated
+                }
+            }
+        )
+    }
+
+    private func animationItemRow(_ binding: Binding<OverlayAnimation>) -> some View {
+        let anim = binding.wrappedValue
+        let isExpanded = expandedAnimationID == anim.id
+        let accentColor = Color(hex: anim.accent)
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(accentColor)
+                    .frame(width: 8, height: 8)
+
+                Button(timeString(anim.start)) {
+                    preview.seek(anim.start)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+                .font(.caption2.monospacedDigit())
+
+                Button {
+                    withAnimation(.easeInOut(duration: 0.15)) {
+                        expandedAnimationID = isExpanded ? nil : anim.id
+                    }
+                } label: {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(anim.title.isEmpty ? OverlayAnimation.typeLabel(anim.type) : anim.title)
+                            .font(.caption.weight(.semibold))
+                            .lineLimit(1)
+                        Text("\(OverlayAnimation.typeLabel(anim.type)) · \(String(format: "%.1fs", anim.duration))")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                if anim.source == "ai" {
+                    Text("AI")
+                        .font(.system(size: 9, weight: .bold))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 2)
+                        .background(.purple.opacity(0.3), in: Capsule())
+                }
+
+                Button {
+                    withAnimation(.easeInOut(duration: 0.15)) {
+                        expandedAnimationID = isExpanded ? nil : anim.id
+                    }
+                } label: {
+                    Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    edit.animations.removeAll { $0.id == anim.id }
+                    if expandedAnimationID == anim.id { expandedAnimationID = nil }
+                } label: {
+                    Image(systemName: "trash")
+                        .font(.caption2)
+                        .foregroundStyle(.red.opacity(0.85))
+                }
+                .buttonStyle(.plain)
+            }
+
+            if isExpanded {
+                VStack(alignment: .leading, spacing: 6) {
+                    TextField(tr("כותרת", "Title"), text: binding.title)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.caption)
+
+                    if anim.type != "zoom" && anim.type != "emoji_pop" {
+                        TextField(
+                            tr("תת-כותרת (אופציונלי)", "Subtitle (optional)"),
+                            text: Binding(
+                                get: { binding.wrappedValue.subtitle ?? "" },
+                                set: { binding.wrappedValue.subtitle = $0.isEmpty ? nil : $0 }
+                            )
+                        )
+                        .textFieldStyle(.roundedBorder)
+                        .font(.caption)
+                    }
+
+                    HStack {
+                        Text(tr("משך", "Duration")).font(.caption2).foregroundStyle(.secondary)
+                        Slider(value: binding.duration, in: 1.0...12.0, step: 0.5)
+                        Text("\(String(format: "%.1f", anim.duration))s")
+                            .font(.caption2.monospacedDigit())
+                            .frame(width: 34, alignment: .trailing)
+                    }
+
+                    if anim.type == "zoom" {
+                        HStack {
+                            Text(tr("זום", "Zoom")).font(.caption2).foregroundStyle(.secondary)
+                            Slider(value: binding.zoomScale, in: 1.05...1.60, step: 0.05)
+                            Text("\(String(format: "%.2fx", anim.zoomScale))")
+                                .font(.caption2.monospacedDigit())
+                                .frame(width: 38, alignment: .trailing)
+                        }
+                        HStack {
+                            Text(tr("מוקד X/Y", "Focus X/Y")).font(.caption2).foregroundStyle(.secondary)
+                            Slider(value: binding.zoomX, in: 0.1...0.9)
+                            Slider(value: binding.zoomY, in: 0.1...0.9)
+                        }
+                    } else {
+                        HStack {
+                            Text(tr("מיקום", "Position")).font(.caption2).foregroundStyle(.secondary)
+                            Picker("", selection: binding.position) {
+                                Text("↙").tag("bl")
+                                Text("↘").tag("br")
+                                Text("↖").tag("tl")
+                                Text("↗").tag("tr")
+                                Text("◎").tag("center")
+                            }
+                            .pickerStyle(.segmented)
+                            .labelsHidden()
+                        }
+
+                        HStack(spacing: 6) {
+                            Text(tr("צבע", "Accent")).font(.caption2).foregroundStyle(.secondary)
+                            ForEach(["#FF3B30", "#0A84FF", "#30D158", "#BF5AF2", "#FF9F0A", "#FFD60A"], id: \.self) { hex in
+                                Button {
+                                    binding.wrappedValue.accent = hex
+                                } label: {
+                                    Circle()
+                                        .fill(Color(hex: hex))
+                                        .frame(width: 16, height: 16)
+                                        .overlay(
+                                            Circle().stroke(.white, lineWidth: anim.accent == hex ? 2 : 0)
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                }
+                .padding(.top, 4)
+            }
+        }
+        .padding(8)
+        .background(.black.opacity(0.24), in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    // MARK: Background Card (Upgraded)
+
+    private var backgroundCard: some View {
+        card(tr("רקע מאחוריך במצלמה", "Camera Background")) {
+            if session.meta?.backgroundAppliedLive == true {
+                Text(tr("כבר הוקלט עם רקע חי. בחירה כאן תחליף אותו מחדש בייצוא.",
+                        "Live background already recorded. Selecting an option here re-processes on export."))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 84), spacing: 6)], spacing: 6) {
+                ForEach(BackgroundMode.allCases) { mode in
+                    let active = edit.background == mode.rawValue
+                    Button {
+                        edit.background = mode.rawValue
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: mode.icon).font(.caption2)
+                            Text(mode.label).font(.caption2.weight(.medium)).lineLimit(1)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
+                        .padding(.horizontal, 6)
+                        .background(
+                            active ? Color.accentColor.opacity(0.32) : Color.white.opacity(0.06),
+                            in: RoundedRectangle(cornerRadius: 7)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            if edit.background == BackgroundMode.blur.rawValue {
+                HStack {
+                    Text(tr("טשטוש", "Blur")).font(.caption)
+                    Slider(value: $edit.backgroundBlur, in: 0.15...1.0)
+                    Text("\(Int(edit.backgroundBlur * 100))%").font(.caption2.monospacedDigit())
+                }
+            }
+
+            if edit.background == BackgroundMode.gradient.rawValue {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(GradientSwatches.all, id: \.id) { swatch in
+                            let selected = edit.backgroundPreset == swatch.id
+                            Button {
+                                edit.backgroundPreset = swatch.id
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Circle()
+                                        .fill(LinearGradient(colors: swatch.colors, startPoint: .topLeading, endPoint: .bottomTrailing))
+                                        .frame(width: 14, height: 14)
+                                    Text(swatch.label).font(.caption2)
+                                }
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 4)
+                                .background(selected ? Color.white.opacity(0.16) : Color.white.opacity(0.05), in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+
+            if edit.background == BackgroundMode.image.rawValue {
+                HStack {
+                    Button(
+                        edit.backgroundImage == nil
+                            ? tr("בחר תמונת רקע", "Choose background image")
+                            : URL(fileURLWithPath: edit.backgroundImage!).lastPathComponent
+                    ) {
+                        if let p = pickFile([.image]) { edit.backgroundImage = p }
+                    }
+                    if edit.backgroundImage != nil {
+                        Button { edit.backgroundImage = nil } label: {
+                            Image(systemName: "xmark.circle")
+                        }
+                        .buttonStyle(.borderless)
+                    }
+                }
+            }
+
+            if edit.background != "none" {
+                Text(tr("מעובד מקומית עם Apple Vision בעת הייצוא", "Processed locally with Apple Vision on export"))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    // MARK: Logo, Intro & Outro Card
+
+    private var brandingIntroOutroCard: some View {
+        card(tr("מיתוג, פתיח וסיום", "Logo, Intro & Outro")) {
+            HStack {
+                Button(
+                    edit.logo == nil
+                        ? tr("הוסף לוגו (PNG שקוף)", "Add logo (transparent PNG)")
+                        : URL(fileURLWithPath: edit.logo!).lastPathComponent
+                ) {
+                    if let p = pickFile([.png, .image]) { edit.logo = p }
+                }
+                if edit.logo != nil {
+                    Button { edit.logo = nil } label: { Image(systemName: "xmark.circle") }
+                        .buttonStyle(.borderless)
+                }
+            }
+
+            if edit.logo != nil {
+                Picker(tr("פינה", "Corner"), selection: $edit.logoPos) {
+                    Text("↖").tag("tl"); Text("↗").tag("tr"); Text("↙").tag("bl"); Text("↘").tag("br")
+                }
+                .pickerStyle(.segmented)
+                Text(tr("גודל לוגו", "Logo size")).font(.caption)
+                Slider(value: $edit.logoSize, in: 0.05...0.3)
+                Text(tr("שקיפות", "Opacity")).font(.caption)
+                Slider(value: $edit.logoOpacity, in: 0.2...1.0)
+            }
+
+            Divider().opacity(0.4)
+
+            HStack {
+                Button {
+                    if let p = pickFile([.movie, .mpeg4Movie, .quickTimeMovie]) { edit.intro = p }
+                } label: {
+                    Label(
+                        edit.intro == nil
+                            ? tr("בחר סרטון פתיח (Intro)", "Choose Intro Video")
+                            : tr("פתיח: ", "Intro: ") + URL(fileURLWithPath: edit.intro!).lastPathComponent,
+                        systemImage: "film.stack"
+                    )
+                }
+                Spacer()
+                if edit.intro != nil {
+                    Button { edit.intro = nil } label: { Image(systemName: "xmark.circle") }
+                        .buttonStyle(.borderless)
+                }
+            }
+
+            HStack {
+                Button {
+                    if let p = pickFile([.movie, .mpeg4Movie, .quickTimeMovie]) { edit.outro = p }
+                } label: {
+                    Label(
+                        edit.outro == nil
+                            ? tr("בחר סרטון סיום (Outro)", "Choose Outro Video")
+                            : tr("סיום: ", "Outro: ") + URL(fileURLWithPath: edit.outro!).lastPathComponent,
+                        systemImage: "film.stack"
+                    )
+                }
+                Spacer()
+                if edit.outro != nil {
+                    Button { edit.outro = nil } label: { Image(systemName: "xmark.circle") }
+                        .buttonStyle(.borderless)
+                }
+            }
+        }
+    }
+
+    // MARK: Captions Card
+
+    private var captionsCard: some View {
+        card(tr("כתוביות", "Captions")) {
+            Toggle(tr("לצרוב כתוביות", "Burn in captions"), isOn: $edit.captions)
+            Picker(tr("סגנון", "Style"), selection: $edit.captionStyle) {
+                Text(tr("גרפיטי", "Graffiti")).tag("graffiti")
+                Text(tr("קופסה", "Box")).tag("box")
+                Text(tr("נקי", "Clean")).tag("clean")
+            }
+            .pickerStyle(.segmented)
+            Picker(tr("שפת דיבור", "Spoken language"), selection: $edit.lang) {
+                Text("עברית").tag("he")
+                Text("English").tag("en")
+            }
+            .pickerStyle(.segmented)
+        }
+    }
+
+    // MARK: Audio & Editing Card
+
+    private var audioAndEditingCard: some View {
+        card(tr("סאונד ועריכה", "Audio & Editing")) {
+            Toggle(tr("סאונד פודקאסט אולפני", "Studio podcast sound"), isOn: $edit.enhance)
+            Toggle(tr("הסרת שתיקות ארוכות", "Remove long silences"), isOn: $edit.removeSilence)
+            Toggle(tr("ניקוי אוטומטי של AI בכל ייצוא", "AI auto clean on every export"), isOn: $edit.claudeAuto)
+            if edit.trimStart > 0 {
+                Text(tr("השקט בהתחלה נחתך: \(String(format: "%.1f", edit.trimStart)) שניות",
+                        "Leading silence trimmed: \(String(format: "%.1f", edit.trimStart))s"))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    // MARK: Actions, Status & Ready Video
+
+    private var actionsCard: some View {
+        card(tr("פעולות", "Actions")) {
+            Button {
+                saveAndRun("all", useEdit: true, provider: activeProvider)
+            } label: {
+                Label(
+                    tr("הכל בלחיצה: נקה, תמלל, ערוך, ייצא", "One click: clean, transcribe, edit, export"),
+                    systemImage: "wand.and.stars"
+                )
+                .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.large)
+            .disabled(engine.running)
+
+            HStack {
+                Button(tr("נקה סאונד", "Clean audio")) {
+                    engine.run("enhance", session: session)
+                }
+                Button(tr("תמלל", "Transcribe")) {
+                    saveAndRun("transcribe")
+                }
+                Button(tr("ייצא", "Export")) {
+                    saveAndRun("render", useEdit: true)
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .disabled(engine.running)
+        }
+    }
+
+    @ViewBuilder
+    private var statusAndLogCard: some View {
+        if engine.running || !engine.log.isEmpty {
+            card(tr("מצב", "Status")) {
+                HStack {
+                    if engine.running { ProgressView().controlSize(.small) }
+                    Text(engine.step).font(.callout)
+                    Spacer()
+                    if engine.running {
+                        Button(tr("עצור", "Stop")) { engine.cancel() }
+                            .buttonStyle(.bordered)
+                            .tint(.red)
+                            .controlSize(.mini)
+                    }
+                    Button(showLog ? tr("הסתר", "Hide") : tr("לוג", "Log")) { showLog.toggle() }
+                        .buttonStyle(.borderless)
+                        .font(.caption)
+                }
+                if showLog || !engine.lastOK {
+                    ScrollView {
+                        Text(engine.log.suffix(80).joined(separator: "\n"))
+                            .font(.system(size: 10, design: .monospaced))
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .textSelection(.enabled)
+                    }
+                    .frame(height: 150)
+                    .padding(6)
+                    .background(.black.opacity(0.35), in: RoundedRectangle(cornerRadius: 6))
+                    .environment(\.layoutDirection, .leftToRight)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var readyVideoCard: some View {
+        if session.has("final.mp4") && !engine.running {
+            card(tr("סרטון מוכן", "Video ready")) {
+                Button {
+                    NSWorkspace.shared.open(session.file("final.mp4"))
+                } label: {
+                    Label(tr("פתח סרטון", "Open video"), systemImage: "play.rectangle.fill")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.green)
+
+                Button(tr("הצג בפיינדר", "Show in Finder")) {
+                    NSWorkspace.shared.activateFileViewerSelecting([session.file("final.mp4")])
+                }
+            }
+        }
+    }
+
+    // MARK: - Helpers
 
     private func posButton(_ icon: String, _ x: Double, _ y: Double) -> some View {
         Button { edit.camX = x; edit.camY = y } label: { Image(systemName: icon) }
@@ -685,7 +1595,316 @@ struct EditorView: View {
     }
 }
 
-// MARK: תצוגת כתוביות
+struct StageMonitorView: View {
+    @ObservedObject var preview: PreviewModel
+    @Binding var edit: EditState
+    let segments: [Segment]
+    let hasCam: Bool
+    let hasScreen: Bool
+    var layoutOverride: String? = nil
+    var aspectOverride: CGFloat? = nil
+
+    private var effectiveLayout: String {
+        let base = layoutOverride ?? edit.layout
+        return hasScreen ? base : "podcast"
+    }
+
+    private var stageAspect: CGFloat {
+        if let aspectOverride { return aspectOverride }
+        return effectiveLayout == "split" ? 9.0 / 16.0 : 16.0 / 9.0
+    }
+
+    private var activeZoom: (scale: CGFloat, anchor: UnitPoint)? {
+        guard let z = edit.animations.first(where: {
+            $0.type == "zoom" && preview.time >= $0.start && preview.time <= $0.end
+        }) else { return nil }
+        let fade = min(0.35, z.duration * 0.25)
+        let elapsed = preview.time - z.start
+        let remaining = z.end - preview.time
+        let tIn = fade > 0 ? min(1.0, elapsed / fade) : 1.0
+        let tOut = fade > 0 ? min(1.0, remaining / fade) : 1.0
+        let factor = min(tIn, tOut)
+        let scale = 1.0 + (max(1.0, z.zoomScale) - 1.0) * factor
+        return (CGFloat(scale), UnitPoint(x: z.zoomX, y: z.zoomY))
+    }
+
+    private var activeVisualAnimations: [OverlayAnimation] {
+        edit.animations.filter {
+            $0.type != "zoom" && preview.time >= $0.start && preview.time <= $0.end
+        }
+    }
+
+    private var currentCaption: String? {
+        guard let s = segments.first(where: { preview.time >= $0.start && preview.time < $0.end }) else { return nil }
+        let isCut = edit.cuts.contains { $0.accepted && $0.start <= s.start + 0.05 && $0.end >= s.end - 0.05 }
+        return isCut ? nil : s.text
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            let size = fit(stageAspect, in: geo.size)
+            stageContent(size)
+                .frame(width: size.width, height: size.height)
+                .clipShape(RoundedRectangle(cornerRadius: 12))
+                .overlay(RoundedRectangle(cornerRadius: 12).stroke(.white.opacity(0.1)))
+                .frame(width: geo.size.width, height: geo.size.height)
+        }
+        .environment(\.layoutDirection, .leftToRight)
+    }
+
+    @ViewBuilder
+    private func stageContent(_ size: CGSize) -> some View {
+        let theme = StageTheme(rawValue: edit.stageTheme) ?? .midnight
+        let scale = max(0.2, size.height / 1080.0)
+        let pad = edit.screenPadding * min(size.width, size.height)
+        let radius = edit.screenRadius * scale
+        let zoom = activeZoom
+
+        ZStack(alignment: .topLeading) {
+            LinearGradient(colors: theme.colors, startPoint: .topLeading, endPoint: .bottomTrailing)
+
+            ZStack {
+                switch effectiveLayout {
+                case "podcast":
+                    if hasCam {
+                        PlayerView(player: preview.cam, fill: true)
+                            .clipShape(RoundedRectangle(cornerRadius: radius))
+                            .padding(pad)
+                    } else {
+                        PlayerView(player: preview.main)
+                    }
+
+                case "split":
+                    VStack(spacing: 0) {
+                        screenPlayer(cornerRadius: radius * 0.6)
+                            .padding(pad * 0.5)
+                            .frame(height: size.height / 2)
+                        if hasCam {
+                            PlayerView(player: preview.cam, fill: true)
+                                .clipShape(RoundedRectangle(cornerRadius: radius * 0.6))
+                                .padding(pad * 0.5)
+                                .frame(height: size.height / 2)
+                        }
+                    }
+
+                case "side":
+                    HStack(spacing: max(0, pad * 0.5)) {
+                        screenPlayer(cornerRadius: radius)
+                            .frame(width: hasCam ? (size.width - pad * 2.5) / 2 : size.width - pad * 2)
+                        if hasCam {
+                            PlayerView(player: preview.cam, fill: true)
+                                .clipShape(RoundedRectangle(cornerRadius: radius))
+                                .frame(width: (size.width - pad * 2.5) / 2)
+                        }
+                    }
+                    .padding(pad)
+
+                case "present":
+                    HStack(spacing: max(8, pad * 0.8)) {
+                        screenPlayer(cornerRadius: max(8, radius))
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        if hasCam {
+                            PlayerView(player: preview.cam, fill: true)
+                                .clipShape(RoundedRectangle(cornerRadius: max(8, radius)))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: max(8, radius))
+                                        .stroke(.white.opacity(0.18), lineWidth: 1.5)
+                                )
+                                .frame(width: size.width * 0.29)
+                        }
+                    }
+                    .padding(max(10, pad))
+
+                case "screen":
+                    screenPlayer(cornerRadius: radius)
+                        .padding(pad)
+
+                default:
+                    screenPlayer(cornerRadius: radius)
+                        .padding(pad)
+
+                    if hasCam {
+                        let d = edit.camSize * size.height
+                        let camCorner = edit.camShape == "rounded" ? d * 0.18 : d / 2
+                        PlayerView(player: preview.cam, fill: true)
+                            .frame(width: d, height: d)
+                            .clipShape(RoundedRectangle(cornerRadius: camCorner))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: camCorner)
+                                    .stroke(.white.opacity(0.92), lineWidth: 3)
+                            )
+                            .shadow(color: .black.opacity(0.5), radius: 10)
+                            .position(x: edit.camX * size.width, y: edit.camY * size.height)
+                            .gesture(
+                                DragGesture(coordinateSpace: .named("stage")).onChanged { v in
+                                    edit.camX = min(max(v.location.x / size.width, 0.05), 0.95)
+                                    edit.camY = min(max(v.location.y / size.height, 0.05), 0.95)
+                                }
+                            )
+                            .help(tr("גרור את הבועה", "Drag the camera"))
+                    }
+                }
+            }
+            .scaleEffect(zoom?.scale ?? 1.0, anchor: zoom?.anchor ?? .center)
+            .animation(.easeInOut(duration: 0.25), value: zoom?.scale ?? 1.0)
+
+            ForEach(activeVisualAnimations) { anim in
+                AnimationOverlayPreview(animation: anim, stageSize: size, scale: scale)
+                    .allowsHitTesting(false)
+            }
+
+            if let path = edit.logo, let img = NSImage(contentsOfFile: path) {
+                logoView(img, size)
+            }
+
+            if edit.captions, let text = currentCaption {
+                CaptionPreview(text: text, style: edit.captionStyle, scale: scale)
+                    .frame(width: size.width * 0.9)
+                    .position(x: size.width / 2, y: size.height * (effectiveLayout == "split" ? 0.86 : 0.88))
+                    .allowsHitTesting(false)
+            }
+        }
+        .coordinateSpace(name: "stage")
+    }
+
+    private func screenPlayer(cornerRadius: CGFloat) -> some View {
+        PlayerView(player: preview.main)
+            .clipShape(RoundedRectangle(cornerRadius: cornerRadius))
+            .shadow(color: .black.opacity(cornerRadius > 0 ? 0.45 : 0), radius: 12)
+    }
+
+    private func logoView(_ img: NSImage, _ size: CGSize) -> some View {
+        let h = edit.logoSize * size.height
+        let w = img.size.height > 0 ? h * img.size.width / img.size.height : h
+        let m = 0.035 * size.height
+        let x = edit.logoPos.hasSuffix("l") ? m + w / 2 : size.width - m - w / 2
+        let y = edit.logoPos.hasPrefix("t") ? m + h / 2 : size.height - m - h / 2
+        return Image(nsImage: img)
+            .resizable()
+            .frame(width: w, height: h)
+            .opacity(edit.logoOpacity)
+            .position(x: x, y: y)
+            .allowsHitTesting(false)
+    }
+
+    private func fit(_ aspect: CGFloat, in s: CGSize) -> CGSize {
+        guard s.width > 0, s.height > 0 else { return .zero }
+        let w = min(s.width, s.height * aspect)
+        return CGSize(width: w, height: w / aspect)
+    }
+}
+
+// MARK: - תצוגה חיה של אנימציות מצגת על הבמה
+
+struct AnimationOverlayPreview: View {
+    let animation: OverlayAnimation
+    let stageSize: CGSize
+    let scale: CGFloat
+
+    var body: some View {
+        let accent = Color(hex: animation.accent)
+        let pad = 28 * scale
+
+        contentView(accent: accent)
+            .frame(maxWidth: stageSize.width * 0.65, alignment: alignmentForPosition)
+            .padding(pad)
+            .frame(width: stageSize.width, height: stageSize.height, alignment: alignmentForPosition)
+    }
+
+    private var alignmentForPosition: Alignment {
+        switch animation.position {
+        case "tl": return .topLeading
+        case "tr": return .topTrailing
+        case "br": return .bottomTrailing
+        case "center": return .center
+        default: return .bottomLeading
+        }
+    }
+
+    @ViewBuilder
+    private func contentView(accent: Color) -> some View {
+        switch animation.type {
+        case "lower_third":
+            HStack(spacing: 12 * scale) {
+                RoundedRectangle(cornerRadius: 3 * scale)
+                    .fill(accent)
+                    .frame(width: 7 * scale, height: 54 * scale)
+                VStack(alignment: .leading, spacing: 2 * scale) {
+                    Text(animation.title)
+                        .font(.system(size: 32 * scale, weight: .bold))
+                        .foregroundStyle(.white)
+                    if let sub = animation.subtitle, !sub.isEmpty {
+                        Text(sub)
+                            .font(.system(size: 21 * scale, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.8))
+                    }
+                }
+            }
+            .padding(.horizontal, 20 * scale)
+            .padding(.vertical, 12 * scale)
+            .background(.black.opacity(0.74), in: RoundedRectangle(cornerRadius: 14 * scale))
+            .overlay(RoundedRectangle(cornerRadius: 14 * scale).stroke(accent.opacity(0.6), lineWidth: 1.5 * scale))
+            .shadow(radius: 10 * scale)
+
+        case "chapter":
+            VStack(alignment: .leading, spacing: 4 * scale) {
+                Text(tr("פרק", "CHAPTER"))
+                    .font(.system(size: 16 * scale, weight: .heavy))
+                    .padding(.horizontal, 10 * scale)
+                    .padding(.vertical, 3 * scale)
+                    .background(accent, in: Capsule())
+                    .foregroundStyle(.white)
+                Text(animation.title)
+                    .font(.system(size: 36 * scale, weight: .heavy))
+                    .foregroundStyle(.white)
+                if let sub = animation.subtitle, !sub.isEmpty {
+                    Text(sub)
+                        .font(.system(size: 20 * scale))
+                        .foregroundStyle(.white.opacity(0.85))
+                }
+            }
+            .padding(18 * scale)
+            .background(.black.opacity(0.76), in: RoundedRectangle(cornerRadius: 16 * scale))
+            .overlay(RoundedRectangle(cornerRadius: 16 * scale).stroke(accent.opacity(0.75), lineWidth: 2 * scale))
+            .shadow(radius: 12 * scale)
+
+        case "emoji_pop":
+            Text(animation.title)
+                .font(.system(size: 34 * scale, weight: .heavy))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 22 * scale)
+                .padding(.vertical, 12 * scale)
+                .background(accent.opacity(0.88), in: Capsule())
+                .overlay(Capsule().stroke(.white.opacity(0.45), lineWidth: 2 * scale))
+                .shadow(color: accent.opacity(0.5), radius: 14 * scale)
+
+        default:
+            // "callout"
+            HStack(alignment: .top, spacing: 10 * scale) {
+                Image(systemName: "sparkles")
+                    .font(.system(size: 26 * scale, weight: .bold))
+                    .foregroundStyle(accent)
+                VStack(alignment: .leading, spacing: 3 * scale) {
+                    Text(animation.title)
+                        .font(.system(size: 28 * scale, weight: .bold))
+                        .foregroundStyle(.white)
+                    if let sub = animation.subtitle, !sub.isEmpty {
+                        Text(sub)
+                            .font(.system(size: 20 * scale))
+                            .foregroundStyle(.white.opacity(0.82))
+                    }
+                }
+            }
+            .padding(.horizontal, 18 * scale)
+            .padding(.vertical, 14 * scale)
+            .background(.black.opacity(0.78), in: RoundedRectangle(cornerRadius: 14 * scale))
+            .overlay(RoundedRectangle(cornerRadius: 14 * scale).stroke(accent, lineWidth: 2 * scale))
+            .shadow(radius: 10 * scale)
+        }
+    }
+}
+
+// MARK: - תצוגת כתוביות
 
 struct CaptionPreview: View {
     let text: String
@@ -716,7 +1935,7 @@ struct CaptionPreview: View {
     }
 }
 
-// MARK: ציר זמן
+// MARK: - ציר זמן
 
 struct TimelineBar: View {
     let duration: Double
@@ -733,30 +1952,56 @@ struct TimelineBar: View {
             let x: (Double) -> CGFloat = { t in duration > 0 ? CGFloat(t / duration) * w : 0 }
             ZStack(alignment: .leading) {
                 RoundedRectangle(cornerRadius: 6).fill(Color.white.opacity(0.08))
+
                 ForEach(Array(segments.enumerated()), id: \.offset) { _, s in
                     RoundedRectangle(cornerRadius: 2)
-                        .fill(Color.accentColor.opacity(0.4))
+                        .fill(Color.accentColor.opacity(0.38))
                         .frame(width: max(1, x(s.end) - x(s.start)), height: 16)
                         .offset(x: x(s.start))
                 }
+
                 Rectangle().fill(.black.opacity(0.65)).frame(width: x(edit.trimStart))
                 if let e = edit.trimEnd {
                     Rectangle().fill(.black.opacity(0.65)).frame(width: max(0, w - x(e))).offset(x: x(e))
                 }
+
                 ForEach(edit.cuts, id: \.self) { c in
-                    Rectangle().fill((c.source?.hasPrefix("claude") == true ? Color.orange : Color.red).opacity(0.55))
-                        .frame(width: max(2, x(c.end) - x(c.start)))
-                        .offset(x: x(c.start))
+                    let isAI = (c.source ?? "").hasPrefix("claude") || (c.source ?? "").hasPrefix("ai")
+                    if c.accepted {
+                        Rectangle()
+                            .fill((isAI ? Color.orange : Color.red).opacity(0.55))
+                            .frame(width: max(2, x(c.end) - x(c.start)))
+                            .offset(x: x(c.start))
+                    } else {
+                        Rectangle()
+                            .stroke(Color.gray.opacity(0.45), style: StrokeStyle(lineWidth: 1, dash: [3, 2]))
+                            .frame(width: max(2, x(c.end) - x(c.start)))
+                            .offset(x: x(c.start))
+                    }
                 }
+
+                // תגי אנימציות למצגת בצבע סגול/טורקיז
+                ForEach(edit.animations) { anim in
+                    let animW = max(6, x(anim.end) - x(anim.start))
+                    Capsule()
+                        .fill(anim.type == "zoom" ? Color.cyan.opacity(0.85) : Color.purple.opacity(0.88))
+                        .frame(width: animW, height: 6)
+                        .offset(x: x(anim.start), y: 15)
+                        .help("\(OverlayAnimation.typeLabel(anim.type)): \(anim.title)")
+                        .onTapGesture { onSeek(anim.start) }
+                }
+
                 ForEach(Array(markers.enumerated()), id: \.offset) { _, m in
                     Image(systemName: m.type == "cut_prev" ? "scissors" : "bookmark.fill")
                         .font(.system(size: 9))
                         .foregroundStyle(.yellow)
-                        .offset(x: x(m.time) - 5, y: -14)
+                        .offset(x: x(m.time) - 5, y: -15)
                 }
+
                 if let m = markIn {
                     Rectangle().fill(.yellow).frame(width: 2).offset(x: x(m))
                 }
+
                 Rectangle().fill(.white).frame(width: 2).offset(x: x(time))
             }
             .contentShape(Rectangle())
@@ -765,8 +2010,25 @@ struct TimelineBar: View {
                 onSeek(max(0, min(duration, Double(v.location.x / w) * duration)))
             })
         }
-        .frame(height: 44)
+        .frame(height: 48)
         .padding(.top, 10)
         .environment(\.layoutDirection, .leftToRight)
+    }
+}
+
+// MARK: - Hex Color Helper
+
+extension Color {
+    init(hex: String) {
+        let cleaned = hex.trimmingCharacters(in: CharacterSet.alphanumerics.inverted)
+        var int: UInt64 = 0
+        guard Scanner(string: cleaned).scanHexInt64(&int), cleaned.count == 6 else {
+            self = .red
+            return
+        }
+        let r = Double((int >> 16) & 0xFF) / 255.0
+        let g = Double((int >> 8) & 0xFF) / 255.0
+        let b = Double(int & 0xFF) / 255.0
+        self.init(red: r, green: g, blue: b)
     }
 }
