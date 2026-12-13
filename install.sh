@@ -90,6 +90,18 @@ studiorec_python_works() {
   "$1" -c 'import sys, venv; assert sys.version_info >= (3, 10)' >/dev/null 2>&1
 }
 
+# DeepFilterNet gets its own Python 3.11 environment: it has no prebuilt wheels for
+# newer Pythons (the build then needs Rust), it does not declare torch as a
+# dependency, and it cannot import torchaudio 2.9 or later.
+studiorec_install_deepfilter() {
+  local prefix="$STUDIOREC_ROOT/mamba/envs/deepfilter" link="$STUDIOREC_ROOT/bin/deepFilter"
+  if "$link" --help >/dev/null 2>&1; then return 0; fi
+  studiorec_conda_install "$prefix" python=3.11 pip &&
+    "$prefix/bin/python3" -m pip install deepfilternet 'torch<2.9' 'torchaudio<2.9' 'numpy<2' soundfile &&
+    "$prefix/bin/deepFilter" --help >/dev/null &&
+    ln -sfn "$prefix/bin/deepFilter" "$link"
+}
+
 studiorec_install_engine() {
   local python="$STUDIOREC_ROOT/venv/bin/python3" source
   if ! studiorec_python_works "$python"; then
@@ -99,7 +111,7 @@ studiorec_install_engine() {
   "$python" -m pip install 'pillow>=9.1' python-bidi arabic-reshaper noisereduce scipy soundfile
   "$python" -m pip install pedalboard || echo "Spotify Pedalboard unavailable on this platform. StudioRec will use FFmpeg studio mastering."
   if [[ "${2:-}" == deepfilter ]]; then
-    "$python" -m pip install deepfilternet || echo "DeepFilterNet unavailable. StudioRec will use FFmpeg denoising."
+    studiorec_install_deepfilter || echo "DeepFilterNet unavailable. StudioRec will use FFmpeg denoising."
   fi
   studiorec_model ggml-ivrit-turbo.bin https://huggingface.co/ivrit-ai/whisper-large-v3-turbo-ggml/resolve/main/ggml-model.bin
   studiorec_model ggml-large-v3-turbo.bin https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo.bin
