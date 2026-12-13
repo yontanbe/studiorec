@@ -327,23 +327,23 @@ struct RecSession: Identifiable, Hashable {
     }
 
     // Built once: the sidebar asks for every title on each render, and DateFormatter is expensive to create.
-    private nonisolated(unsafe) static let folderDateFormatter: DateFormatter = {
+    private static let folderDateFormatterBox = SendableBox<DateFormatter>({
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "yyyy-MM-dd_HH-mm-ss"
         return formatter
-    }()
-    private nonisolated(unsafe) static let displayDateFormatter: DateFormatter = {
+    }())
+    private static let displayDateFormatterBox = SendableBox<DateFormatter>({
         let formatter = DateFormatter()
         formatter.dateFormat = "d.M.yy  HH:mm"
         return formatter
-    }()
+    }())
 
     var title: String {
         // Collision-suffixed folders ("2026-01-01_10-00-00-2") still show their time.
         let name = String(url.lastPathComponent.prefix(19))
-        guard let d = Self.folderDateFormatter.date(from: name) else { return url.lastPathComponent }
-        return Self.displayDateFormatter.string(from: d)
+        guard let d = Self.folderDateFormatterBox.value.date(from: name) else { return url.lastPathComponent }
+        return Self.displayDateFormatterBox.value.string(from: d)
     }
 
     var meta: SessionMeta? {
@@ -673,4 +673,10 @@ enum SessionFiles {
         guard !files.fileExists(atPath: backup.path) else { return }
         try? files.copyItem(at: url, to: backup)
     }
+}
+
+/// Holds a value that is only read after creation, so it is safe to share across threads.
+final class SendableBox<T>: @unchecked Sendable {
+    let value: T
+    init(_ value: T) { self.value = value }
 }

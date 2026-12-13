@@ -88,11 +88,11 @@ final class MicMonitor: NSObject, ObservableObject {
     private let state = MonitorCaptureState()
 }
 
-private final class MonitorCaptureState {
+private final class MonitorCaptureState: @unchecked Sendable {
     var capture: MicrophoneCapture?
 }
 
-final class MicrophoneCapture: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate {
+final class MicrophoneCapture: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate, @unchecked Sendable {
     private static let sampleRate = 48_000.0
     private let session = AVCaptureSession()
     private let output = AVCaptureAudioDataOutput()

@@ -123,7 +123,7 @@ final class LiveCameraPipeline: NSObject, ObservableObject {
     }
 }
 
-private final class CameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
+private final class CameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @unchecked Sendable {
     let queue = DispatchQueue(label: "studiorec.camera.video", qos: .userInitiated)
     var background = BackgroundConfig()
     var onPreview: (@MainActor (CGImage, Int) -> Void)?

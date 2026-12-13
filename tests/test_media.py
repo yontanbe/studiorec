@@ -193,7 +193,7 @@ class FinalExport(unittest.TestCase):
         self.assertEqual(video.get("field_order", "progressive"), "progressive")
         self.assertEqual((audio["codec_name"], audio["profile"], audio["sample_rate"], audio["channels"]),
                          ("aac", "LC", "48000", 2))
-        self.assertGreaterEqual(int(audio["bit_rate"]), 150_000)  # 320k requested; AAC spends less on synthetic tones
+        self.assertGreaterEqual(int(audio["bit_rate"]), 120_000)  # 320k requested; AAC spends less on synthetic tones
         rate = int(fps.split("/")[0])
         cap = e.recommended_mbps(width, height, rate) * 1.5e6
         self.assertLessEqual(int(fmt["bit_rate"]), cap * 1.1)

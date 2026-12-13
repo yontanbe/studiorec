@@ -1018,7 +1018,7 @@ final class CaptureMovieWriter {
     }
 }
 
-private final class ScreenCaptureSegment: NSObject, SCStreamOutput, SCStreamDelegate {
+private final class ScreenCaptureSegment: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
     private let queue = DispatchQueue(label: "studiorec.screen.capture", qos: .userInitiated)
     private let timeline: CaptureTimeline
     private let movie: CaptureMovieWriter
@@ -1158,7 +1158,7 @@ private final class ScreenCaptureSegment: NSObject, SCStreamOutput, SCStreamDele
                 lastRepeatTime = pts
             case .audio:
                 if CMSampleBufferDataIsReady(sampleBuffer) { try movie.appendAudio(sampleBuffer) }
-            @unknown default:
+            default:  // newer SDKs add .microphone; we capture the mic separately
                 break
             }
         } catch {
