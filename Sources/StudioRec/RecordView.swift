@@ -5,12 +5,13 @@ import UniformTypeIdentifiers
 
 struct RecordView: View {
     @EnvironmentObject var recorder: Recorder
-    @EnvironmentObject var mic: MicMonitor
     @EnvironmentObject var aiAuth: AIAuthManager
 
     @State private var customPresets: [TemplatePreset] = []
-    @State private var isPrompterExpanded = false
+    // Persisted so the language switch (which rebuilds this view) does not collapse the teleprompter.
+    @AppStorage("recordPrompterExpanded") private var isPrompterExpanded = false
     @State private var showAIAuth = false
+    @State private var micStartToken = 0
 
     private var allPresets: [TemplatePreset] {
         TemplatePreset.builtIn + customPresets
@@ -27,63 +28,66 @@ struct RecordView: View {
 
     var body: some View {
         ZStack {
-            LinearGradient(
-                colors: [
-                    Color(red: 0.05, green: 0.06, blue: 0.10),
-                    Color(red: 0.11, green: 0.05, blue: 0.11),
-                    Color(red: 0.06, green: 0.06, blue: 0.09)
-                ],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
-            .ignoresSafeArea()
+            SRBackdrop()
 
-            ScrollView {
-                HStack(alignment: .top, spacing: 22) {
-                    // עמודה ראשית: תצוגה חיה של המצלמה והתבנית + בורר תבניות + שליטה ברקע חי
-                    VStack(alignment: .leading, spacing: 16) {
-                        lobbyHeader
-                        stagePreviewCard
-                        templatePickerStrip
-                        liveBackgroundCard
-                    }
-                    .frame(minWidth: 520, maxWidth: .infinity)
+            VStack(spacing: 0) {
+                topBar
 
-                    // עמודה ימנית/משנית: מקורות, מד מיקרופון חי, הקלטה, טלפרומפטר ו-AI
-                    VStack(spacing: 14) {
-                        sourcesCard
-                        liveMicCheckCard
-                        recordControlsCard
-                        teleprompterCard
-                        aiQuickStatusPill
+                ScrollView {
+                    HStack(alignment: .top, spacing: Theme.Space.lg) {
+                        // עמודה ראשית: תצוגה חיה של המצלמה והתבנית + בורר תבניות + שליטה ברקע חי
+                        VStack(alignment: .leading, spacing: Theme.Space.md) {
+                            stagePreviewCard
+                            templatePickerStrip
+                            liveBackgroundCard
+                        }
+                        .frame(minWidth: 400, maxWidth: .infinity)
+
+                        // עמודה משנית: מקורות, מד מיקרופון חי, טלפרומפטר ו-AI
+                        VStack(spacing: Theme.Space.md) {
+                            sourcesCard
+                            liveMicCheckCard
+                            teleprompterCard
+                            aiQuickStatusPill
+                        }
+                        .frame(width: 320)
                     }
-                    .frame(width: 350)
+                    .padding(.horizontal, Theme.Space.xl)
+                    .padding(.top, Theme.Space.lg)
+                    .padding(.bottom, Theme.Space.xxl + Theme.Space.lg)
                 }
-                .padding(24)
+
+                // סרגל שליטה תחתון בסגנון composer
+                recordControlsCard
+                    .padding(.horizontal, Theme.Space.xl)
+                    .padding(.top, Theme.Space.xs)
+                    .padding(.bottom, Theme.Space.lg)
             }
 
             if let c = recorder.countdown {
                 ZStack {
-                    Color.black.opacity(0.45).ignoresSafeArea()
+                    Color.black.opacity(0.6).ignoresSafeArea()
                     Text("\(c)")
-                        .font(.system(size: 180, weight: .black, design: .rounded))
+                        .font(.system(size: 160, weight: .semibold).monospacedDigit())
                         .foregroundStyle(.white)
-                        .shadow(color: .red.opacity(0.5), radius: 28)
                         .transition(.scale.combined(with: .opacity))
                         .id(c)
                 }
             }
         }
-        .animation(.spring(duration: 0.35), value: recorder.countdown)
+        .animation(Theme.Motion.spring, value: recorder.countdown)
+        .animation(Theme.Motion.spring, value: recorder.isRecording)
+        .tint(Theme.accent)
         .task {
             customPresets = TemplatePreset.loadCustom()
-            await recorder.refreshDevices()
-            mic.start(deviceID: recorder.micID)
-            recorder.startPreviewIfNeeded()
+            // A language switch rebuilds this view mid-recording: never touch devices/preview then.
+            if !recorder.isRecording {
+                await recorder.refreshDevices()
+                recorder.startPreviewIfNeeded()
+            }
+            micStartToken += 1
         }
-        .onChange(of: recorder.micID) { _, id in
-            mic.start(deviceID: id)
-        }
+        .background(MicStartBridge(micID: recorder.micID, token: micStartToken))
         .onChange(of: recorder.cameraID) { _, _ in
             if recorder.recordCamera {
                 recorder.startPreviewIfNeeded()
@@ -107,27 +111,52 @@ struct RecordView: View {
 
     // MARK: - Header
 
-    private var lobbyHeader: some View {
-        HStack(alignment: .center) {
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 10) {
-                    Text("StudioRec")
-                        .font(.system(size: 30, weight: .heavy, design: .rounded))
-                    Text(recorder.recordScreen
-                         ? tr("מצגת ומצלמה", "Slides & Camera")
-                         : tr("פודקאסט אולפני", "Podcast Studio"))
-                        .font(.caption.weight(.semibold))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 4)
-                        .background(Color.accentColor.opacity(0.22), in: Capsule())
-                        .foregroundStyle(Color.accentColor)
-                }
-                Text(tr("בדוק את התבנית, המצלמה, הרקע והמיקרופון בזמן אמת לפני הלחיצה על הקלטה.",
-                        "Preview your template, live camera, background & mic in real time before hitting record."))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+    private var topBar: some View {
+        SRTopBar(reservesWindowControls: true) {
+            Text("StudioRec")
+                .font(Theme.Typo.heading)
+                .foregroundStyle(Theme.textPrimary)
+            SRBadge(recorder.recordScreen
+                    ? tr("מצגת ומצלמה", "Slides & Camera")
+                    : tr("פודקאסט אולפני", "Podcast Studio"),
+                    tone: .accent)
+            if recorder.isRecording {
+                SRRecIndicator(isPaused: recorder.isPaused, timeText: timeString(recorder.elapsed))
+                    .transition(.opacity.combined(with: .scale(scale: 0.9)))
             }
-            Spacer()
+        } trailing: {
+            Text(tr("בדוק את התבנית, המצלמה, הרקע והמיקרופון בזמן אמת לפני הלחיצה על הקלטה.",
+                    "Preview your template, live camera, background & mic in real time before hitting record."))
+                .font(Theme.Typo.caption)
+                .foregroundStyle(Theme.textTertiary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .layoutPriority(-1)
+        }
+    }
+
+    // MARK: - Slots
+
+    /// Background image gallery, directly under the mode chips whenever the camera is on.
+    @ViewBuilder private var backgroundImageSlot: some View {
+        if recorder.recordCamera {
+            BackgroundGalleryView(recorder: recorder)
+        }
+    }
+
+    /// Display thumbnails (replaces the plain dropdown) when recording a whole display.
+    @ViewBuilder private var monitorPickerSlot: some View {
+        if recorder.selectedWindowID.isEmpty {
+            DisplayPickerView(recorder: recorder)
+        } else if let notice = recorder.displayNotice {
+            HStack(spacing: Theme.Space.sm) {
+                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Theme.warning)
+                Text(notice).font(Theme.Typo.caption).foregroundStyle(Theme.textPrimary)
+                Spacer(minLength: 0)
+                Button { recorder.displayNotice = nil } label: { Image(systemName: "xmark") }
+                    .buttonStyle(.srIcon(size: 22))
+                    .accessibilityLabel(tr("סגור", "Dismiss"))
+            }
         }
     }
 
@@ -139,23 +168,19 @@ struct RecordView: View {
                 let fitted = fitSize(aspect: stageAspect, in: geo.size)
                 liveStageContent(size: fitted)
                     .frame(width: fitted.width, height: fitted.height)
-                    .clipShape(RoundedRectangle(cornerRadius: 16))
+                    .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.md, style: .continuous))
                     .overlay(
-                        RoundedRectangle(cornerRadius: 16)
-                            .stroke(.white.opacity(0.14), lineWidth: 1)
+                        RoundedRectangle(cornerRadius: Theme.Radius.md, style: .continuous)
+                            .strokeBorder(Theme.hairlineStrong, lineWidth: 0.5)
                     )
-                    .shadow(color: .black.opacity(0.45), radius: 18, y: 8)
+                    .shadow(color: .black.opacity(0.30), radius: 12, y: 4)
                     .frame(width: geo.size.width, height: geo.size.height)
             }
             .environment(\.layoutDirection, .leftToRight)
-            .frame(minHeight: 310, maxHeight: 420)
+            .aspectRatio(stageAspect, contentMode: .fit)
+            .frame(minHeight: 200, maxHeight: 420)
         }
-        .padding(14)
-        .background(.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 20))
-        .overlay(
-            RoundedRectangle(cornerRadius: 20)
-                .stroke(.white.opacity(0.08), lineWidth: 1)
-        )
+        .srCard(padding: Theme.Space.md, radius: Theme.Radius.xl)
     }
 
     @ViewBuilder
@@ -226,7 +251,7 @@ struct RecordView: View {
             HStack(spacing: 8) {
                 HStack(spacing: 5) {
                     Circle()
-                        .fill(recorder.isRecording ? Color.red : Color.green)
+                        .fill(recorder.isRecording ? Theme.record : Theme.success)
                         .frame(width: 7, height: 7)
                     Text(recorder.isRecording ? "REC" : "LIVE")
                         .font(.system(size: 10, weight: .heavy, design: .rounded))
@@ -236,7 +261,8 @@ struct RecordView: View {
                 }
                 .padding(.horizontal, 9)
                 .padding(.vertical, 4)
-                .background(.black.opacity(0.55), in: Capsule())
+                .background(.black.opacity(0.6), in: Capsule())
+                .foregroundStyle(.white)
 
                 Spacer()
 
@@ -343,76 +369,70 @@ struct RecordView: View {
     // MARK: - Template Picker Strip
 
     private var templatePickerStrip: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Label(tr("תבנית צילום", "Recording Template"), systemImage: "rectangle.3.group.fill")
-                    .font(.subheadline.weight(.semibold))
-                Spacer()
-                Text(recorder.selectedPreset.displayName)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-
+        SRCard(tr("תבנית צילום", "Recording Template"), icon: "rectangle.3.group", trailing: {
+            Text(recorder.selectedPreset.displayName)
+                .font(Theme.Typo.caption)
+                .foregroundStyle(Theme.textSecondary)
+        }) {
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 10) {
+                HStack(spacing: Theme.Space.sm + 2) {
                     ForEach(allPresets) { preset in
                         let selected = recorder.selectedPreset.id == preset.id
                         let theme = StageTheme(rawValue: preset.stageTheme) ?? .midnight
                         Button {
-                            recorder.applyPreset(preset)
+                            withAnimation(Theme.Motion.spring) { recorder.applyPreset(preset) }
                         } label: {
                             VStack(spacing: 6) {
                                 ZStack {
-                                    RoundedRectangle(cornerRadius: 10)
+                                    RoundedRectangle(cornerRadius: Theme.Radius.sm, style: .continuous)
                                         .fill(LinearGradient(colors: theme.colors, startPoint: .topLeading, endPoint: .bottomTrailing))
                                         .frame(width: 82, height: 48)
                                     Image(systemName: preset.icon)
-                                        .font(.system(size: 18, weight: .semibold))
-                                        .foregroundStyle(.white)
+                                        .font(.system(size: 17, weight: .medium))
+                                        .foregroundStyle(.white.opacity(0.92))
                                 }
                                 .overlay(
-                                    RoundedRectangle(cornerRadius: 10)
-                                        .stroke(selected ? Color.accentColor : Color.white.opacity(0.12), lineWidth: selected ? 2.5 : 1)
+                                    RoundedRectangle(cornerRadius: Theme.Radius.sm, style: .continuous)
+                                        .strokeBorder(selected ? Theme.accent : Theme.hairline, lineWidth: selected ? 1.5 : 0.5)
                                 )
 
                                 Text(preset.displayName)
-                                    .font(.caption2.weight(selected ? .bold : .medium))
-                                    .foregroundStyle(selected ? .white : .secondary)
+                                    .font(.system(size: 11, weight: selected ? .semibold : .regular))
+                                    .foregroundStyle(selected ? Theme.textPrimary : Theme.textSecondary)
                                     .lineLimit(1)
                             }
                             .padding(6)
                             .background(
-                                selected ? Color.accentColor.opacity(0.16) : Color.white.opacity(0.03),
-                                in: RoundedRectangle(cornerRadius: 12)
+                                selected ? Theme.surfacePressed : Color.clear,
+                                in: RoundedRectangle(cornerRadius: Theme.Radius.md - 2, style: .continuous)
                             )
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.srTile)
                     }
                 }
+                .padding(.horizontal, Theme.Space.md)
             }
+            .mask(
+                HStack(spacing: 0) {
+                    LinearGradient(colors: [.clear, .black], startPoint: .leading, endPoint: .trailing).frame(width: 14)
+                    Color.black
+                    LinearGradient(colors: [.black, .clear], startPoint: .leading, endPoint: .trailing).frame(width: 14)
+                }
+                .environment(\.layoutDirection, .leftToRight)
+            )
         }
-        .padding(14)
-        .background(.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 16))
-        .overlay(RoundedRectangle(cornerRadius: 16).stroke(.white.opacity(0.08)))
         .disabled(recorder.isRecording)
     }
 
     // MARK: - Live Background Control Card
 
     private var liveBackgroundCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Label(tr("רקע חי במצלמה (Apple Vision)", "Live Camera Background (Apple Vision)"), systemImage: "person.and.background.dotted")
-                    .font(.subheadline.weight(.semibold))
-                Spacer()
-                if !recorder.recordCamera {
-                    Text(tr("המצלמה כבויה", "Camera off"))
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
+        SRCard(tr("רקע חי במצלמה (Apple Vision)", "Live Camera Background (Apple Vision)"), icon: "person.and.background.dotted", trailing: {
+            if !recorder.recordCamera {
+                SRBadge(tr("המצלמה כבויה", "Camera off"), tone: .neutral)
             }
-
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 105), spacing: 8)], spacing: 8) {
+        }) {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 105), spacing: Theme.Space.sm)], spacing: Theme.Space.sm) {
                 ForEach(BackgroundMode.allCases) { mode in
                     let active = recorder.liveBackground.mode == mode
                     Button {
@@ -422,32 +442,28 @@ struct RecordView: View {
                     } label: {
                         HStack(spacing: 6) {
                             Image(systemName: mode.icon)
-                                .font(.caption)
+                                .font(.system(size: 11, weight: .medium))
                             Text(mode.label)
-                                .font(.caption.weight(.medium))
+                                .font(.system(size: 11.5, weight: active ? .semibold : .medium))
                                 .lineLimit(1)
                         }
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 8)
                         .padding(.horizontal, 8)
-                        .background(
-                            active ? Color.accentColor.opacity(0.28) : Color.white.opacity(0.06),
-                            in: RoundedRectangle(cornerRadius: 10)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 10)
-                                .stroke(active ? Color.accentColor : Color.white.opacity(0.08), lineWidth: 1)
-                        )
+                        .srChip(isOn: active)
                     }
                     .buttonStyle(.plain)
                 }
             }
 
-            if recorder.liveBackground.mode == .blur {
-                HStack(spacing: 12) {
+            backgroundImageSlot
+
+            if recorder.liveBackground.mode != .none {
+                HStack(spacing: Theme.Space.md) {
+                if recorder.liveBackground.mode == .blur {
                     Text(tr("עוצמת טשטוש", "Blur strength"))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .font(Theme.Typo.caption)
+                        .foregroundStyle(Theme.textSecondary)
                     Slider(
                         value: Binding(
                             get: { recorder.liveBackground.blurStrength },
@@ -460,16 +476,35 @@ struct RecordView: View {
                         in: 0.15...1.0
                     )
                     Text("\(Int(recorder.liveBackground.blurStrength * 100))%")
-                        .font(.caption.monospacedDigit())
-                        .frame(width: 38, alignment: .trailing)
+                        .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                        .foregroundStyle(Theme.textSecondary)
+                        .frame(width: 40, alignment: .trailing)
+                }
+                    Text(tr("קצה", "Edge"))
+                        .font(Theme.Typo.caption)
+                        .foregroundStyle(Theme.textSecondary)
+                    Picker("", selection: Binding(
+                        get: { recorder.liveBackground.edge },
+                        set: { v in
+                            var cfg = recorder.liveBackground
+                            cfg.edge = v
+                            recorder.updateLiveBackground(cfg)
+                        }
+                    )) {
+                        ForEach(BackgroundEdge.allCases) { Text($0.label).tag($0) }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(maxWidth: 220)
+                    .accessibilityLabel(tr("קצה הרקע", "Background edge"))
                 }
             }
 
             if recorder.liveBackground.mode == .gradient {
-                HStack(spacing: 10) {
+                HStack(spacing: Theme.Space.sm) {
                     Text(tr("פלטת רקע", "Gradient"))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .font(Theme.Typo.caption)
+                        .foregroundStyle(Theme.textSecondary)
                     ForEach(GradientSwatches.all, id: \.id) { swatch in
                         let selected = recorder.liveBackground.gradientPreset == swatch.id
                         Button {
@@ -480,18 +515,18 @@ struct RecordView: View {
                             HStack(spacing: 5) {
                                 Circle()
                                     .fill(LinearGradient(colors: swatch.colors, startPoint: .topLeading, endPoint: .bottomTrailing))
-                                    .frame(width: 16, height: 16)
-                                    .overlay(Circle().stroke(.white, lineWidth: selected ? 2 : 0.5))
+                                    .frame(width: 14, height: 14)
+                                    .overlay(Circle().strokeBorder(Theme.hairlineStrong, lineWidth: 0.5))
                                 Text(swatch.label)
-                                    .font(.caption2.weight(selected ? .bold : .regular))
+                                    .font(.system(size: 11, weight: selected ? .semibold : .regular))
                             }
                             .padding(.horizontal, 8)
                             .padding(.vertical, 5)
-                            .background(selected ? Color.white.opacity(0.14) : Color.white.opacity(0.05), in: Capsule())
+                            .srChip(isOn: selected, radius: 20)
                         }
                         .buttonStyle(.plain)
                     }
-                    Spacer()
+                    Spacer(minLength: 0)
                 }
             }
 
@@ -511,8 +546,7 @@ struct RecordView: View {
                             systemImage: "photo.on.rectangle"
                         )
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+                    .buttonStyle(.sr(.secondary, size: .small))
 
                     if recorder.liveBackground.imagePath != nil {
                         Button {
@@ -520,47 +554,42 @@ struct RecordView: View {
                             cfg.imagePath = nil
                             recorder.updateLiveBackground(cfg)
                         } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .foregroundStyle(.secondary)
+                            Image(systemName: "xmark")
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.srIcon(size: 24))
+                        .help(tr("הסר תמונת רקע", "Remove background image"))
+                        .accessibilityLabel(tr("הסר תמונת רקע", "Remove background image"))
                     }
-                    Spacer()
+                    Spacer(minLength: 0)
                 }
             }
         }
-        .padding(14)
-        .background(.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 16))
-        .overlay(RoundedRectangle(cornerRadius: 16).stroke(.white.opacity(0.08)))
         .disabled(!recorder.recordCamera)
+        .srAnimated(recorder.liveBackground.mode)
     }
 
     // MARK: - Right Column: Sources, Live Mic, Controls
 
     private var sourcesCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Label(tr("מקורות הקלטה", "Recording Sources"), systemImage: "slider.horizontal.3")
-                    .font(.subheadline.weight(.semibold))
-                Spacer()
-                Button {
-                    Task { await recorder.refreshDevices() }
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.caption)
-                }
-                .buttonStyle(.borderless)
-                .help(tr("רענן מכשירים וחלונות", "Refresh devices & windows"))
+        SRCard(tr("מקורות הקלטה", "Recording Sources"), icon: "slider.horizontal.3", trailing: {
+            Button {
+                Task { await recorder.refreshDevices() }
+            } label: {
+                Image(systemName: "arrow.clockwise")
             }
-
+            .buttonStyle(.srIcon(size: 24))
+            .help(tr("רענן מכשירים וחלונות", "Refresh devices & windows"))
+            .accessibilityLabel(tr("רענן מכשירים וחלונות", "Refresh devices & windows"))
+        }) {
             Toggle(isOn: $recorder.recordScreen) {
                 Label(tr("הקלט מסך / מצגת", "Record screen / slides"), systemImage: "display")
-                    .font(.callout)
+                    .font(Theme.Typo.body)
             }
             .toggleStyle(.switch)
+            .controlSize(.small)
 
             if recorder.recordScreen {
-                devicePicker(tr("מסך", "Display"), "display", $recorder.displayID, recorder.displays)
+                monitorPickerSlot
 
                 Picker(selection: $recorder.selectedWindowID) {
                     Text(tr("כל המסך", "Full Display")).tag("")
@@ -569,152 +598,80 @@ struct RecordView: View {
                     }
                 } label: {
                     Label(tr("חלון", "Window"), systemImage: "macwindow")
+                        .font(Theme.Typo.body)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
                         .frame(width: 92, alignment: .leading)
                 }
             } else {
                 Text(tr("מצב פודקאסט: מצלמה ומיקרופון בלבד.", "Podcast mode: Camera & microphone only."))
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
+                    .font(Theme.Typo.caption)
+                    .foregroundStyle(Theme.textSecondary)
             }
 
-            Divider().opacity(0.4)
+            SRDivider()
 
             HStack {
                 devicePicker(tr("מצלמה", "Camera"), "video", $recorder.cameraID, recorder.cameras)
                     .disabled(!recorder.recordCamera)
                 Toggle("", isOn: $recorder.recordCamera)
                     .labelsHidden()
+                    .accessibilityLabel(tr("הקלט מצלמה", "Record camera"))
+                    .help(tr("הקלט מצלמה", "Record camera"))
                     .toggleStyle(.switch)
+                    .controlSize(.small)
             }
 
             devicePicker(tr("מיקרופון", "Mic"), "mic", $recorder.micID, recorder.mics)
 
             Toggle(isOn: $recorder.recordSystemAudio) {
                 Label(tr("גם סאונד מהמחשב", "System audio"), systemImage: "speaker.wave.2")
-                    .font(.callout)
+                    .font(Theme.Typo.body)
             }
             .toggleStyle(.switch)
+            .controlSize(.small)
         }
-        .padding(16)
-        .background(.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 16))
-        .overlay(RoundedRectangle(cornerRadius: 16).stroke(.white.opacity(0.08)))
         .disabled(recorder.isRecording)
     }
 
     private var liveMicCheckCard: some View {
-        let hearing = mic.isHearingVoice || mic.level > 0.08
-        let dbText = mic.peakDB > -99 ? String(format: "%.0f dB", mic.peakDB) : "-∞ dB"
-
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                ZStack {
-                    if hearing {
-                        Circle()
-                            .fill(Color.green.opacity(0.35))
-                            .frame(width: 18, height: 18)
-                    }
-                    Circle()
-                        .fill(hearing ? Color.green : (mic.running ? Color.orange : Color.gray))
-                        .frame(width: 10, height: 10)
-                }
-                Text(hearing
-                     ? tr("מיקרופון קולט אותך היטב!", "Mic active — hearing you!")
-                     : (mic.running
-                        ? tr("דבר כדי לבדוק מיקרופון", "Speak to check your mic")
-                        : tr("מיקרופון לא מחובר", "Microphone inactive")))
-                    .font(.callout.weight(.semibold))
-                    .foregroundStyle(hearing ? .green : .primary)
-
-                Spacer()
-
-                Text(dbText)
-                    .font(.caption.monospacedDigit().weight(.semibold))
-                    .foregroundStyle(.secondary)
-                    .environment(\.layoutDirection, .leftToRight)
-            }
-
-            LevelMeter(level: mic.level)
-                .frame(height: 12)
-
-            HStack {
-                Text(mic.deviceName.isEmpty ? tr("ברירת מחדל", "Default") : mic.deviceName)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-
-                Spacer()
-
-                if recorder.isRecording && recorder.isCapturingMicAudio {
-                    Text("CAPTURE ON")
-                        .font(.system(size: 9, weight: .bold))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(.green.opacity(0.22), in: Capsule())
-                        .foregroundStyle(.green)
-                }
-            }
-
-            Button {
-                AVCaptureDevice.showSystemUserInterface(.microphoneModes)
-            } label: {
-                Label(tr("בידוד קול של אפל (Voice Isolation)", "Apple Voice Isolation"), systemImage: "person.wave.2")
-                    .font(.caption)
-            }
-            .buttonStyle(.borderless)
-        }
-        .padding(14)
-        .background(
-            RoundedRectangle(cornerRadius: 16)
-                .fill(hearing ? Color.green.opacity(0.08) : Color.black.opacity(0.28))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 16)
-                .stroke(hearing ? Color.green.opacity(0.45) : Color.white.opacity(0.1), lineWidth: 1)
-        )
-        .animation(.easeInOut(duration: 0.18), value: hearing)
+        MicCheckCard(isRecording: recorder.isRecording, isCapturing: recorder.isCapturingMicAudio)
     }
 
+    /// Composer-style bottom bar: record button, time/status, active sources, pause/stop.
     private var recordControlsCard: some View {
-        VStack(spacing: 12) {
-            Button {
+        HStack(spacing: Theme.Space.md) {
+            SRRecordButton(isRecording: recorder.isRecording, size: 44) {
                 Task {
                     if recorder.isRecording { await recorder.stop() } else { await recorder.start() }
                 }
-            } label: {
-                ZStack {
-                    Circle()
-                        .fill(recorder.isRecording ? Color.white : Color.red)
-                        .frame(width: 92, height: 92)
-                        .shadow(color: .red.opacity(0.55), radius: recorder.isRecording ? 6 : 20)
-                    if recorder.isRecording {
-                        RoundedRectangle(cornerRadius: 8)
-                            .fill(.red)
-                            .frame(width: 32, height: 32)
-                    } else {
-                        Circle()
-                            .stroke(.white.opacity(0.85), lineWidth: 3)
-                            .frame(width: 78, height: 78)
-                    }
+            }
+            .frame(width: 62, height: 62)
+            .keyboardShortcut("r", modifiers: [.command, .shift])
+            .help(tr("התחל או עצור הקלטה  \(L.ltr("⇧⌘R"))", "Start or stop recording  ⇧⌘R"))
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text(recorder.isRecording ? timeString(recorder.elapsed) : recorder.status)
+                    .font(recorder.isRecording ? Theme.Typo.timer(22) : Theme.Typo.bodyMedium)
+                    .foregroundStyle(recorder.isRecording ? Theme.record : Theme.textPrimary)
+                    .lineLimit(2)
+                if !recorder.isRecording {
+                    SRKeycap("⇧⌘R")
                 }
             }
-            .buttonStyle(.plain)
-            .keyboardShortcut("r", modifiers: [.command, .shift])
-            .help(tr("התחל או עצור הקלטה  ⇧⌘R", "Start or stop recording  ⇧⌘R"))
+            .frame(minWidth: 120, alignment: .leading)
 
-            VStack(spacing: 4) {
-                Text(recorder.isRecording ? timeString(recorder.elapsed) : recorder.status)
-                    .font(.title3.monospacedDigit().weight(.semibold))
-                    .foregroundStyle(recorder.isRecording ? .red : .secondary)
-                    .multilineTextAlignment(.center)
-                if !recorder.isRecording {
-                    Text("⇧⌘R")
-                        .font(.caption2.monospaced())
-                        .foregroundStyle(.secondary)
-                }
+            Spacer(minLength: Theme.Space.md)
+
+            HStack(spacing: 6) {
+                if recorder.recordScreen { SRBadge(tr("מסך", "Screen"), icon: "display") }
+                if recorder.recordCamera { SRBadge(tr("מצלמה", "Camera"), icon: "video") }
+                SRBadge(tr("מיקרופון", "Mic"), icon: "mic")
+                if recorder.recordSystemAudio { SRBadge(tr("סאונד מערכת", "System"), icon: "speaker.wave.2") }
             }
 
             if recorder.isRecording {
-                HStack(spacing: 10) {
+                HStack(spacing: Theme.Space.sm) {
                     Button {
                         Task { await recorder.togglePause() }
                     } label: {
@@ -722,50 +679,42 @@ struct RecordView: View {
                             recorder.isPaused ? tr("המשך", "Resume") : tr("השהה", "Pause"),
                             systemImage: recorder.isPaused ? "play.fill" : "pause.fill"
                         )
-                        .frame(maxWidth: .infinity)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.orange)
+                    .buttonStyle(.srSecondary)
 
                     Button {
                         Task { await recorder.stop() }
                     } label: {
                         Label(tr("עצור", "Stop"), systemImage: "stop.fill")
-                            .frame(maxWidth: .infinity)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.red)
+                    .buttonStyle(.srDestructive)
                 }
+                .transition(.opacity.combined(with: .scale(scale: 0.96)))
             }
         }
-        .padding(16)
-        .frame(maxWidth: .infinity)
-        .background(.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 16))
-        .overlay(RoundedRectangle(cornerRadius: 16).stroke(.white.opacity(0.08)))
+        .srComposer()
+        .srAnimated(recorder.isRecording)
     }
 
     private var teleprompterCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: Theme.Space.sm + 2) {
             Button {
-                withAnimation(.easeInOut(duration: 0.2)) {
+                withAnimation(Theme.Motion.spring) {
                     isPrompterExpanded.toggle()
                 }
             } label: {
-                HStack {
+                HStack(spacing: Theme.Space.sm) {
                     Label(tr("טלפרומפטר", "Teleprompter"), systemImage: "text.alignleft")
-                        .font(.subheadline.weight(.semibold))
+                        .font(Theme.Typo.heading)
+                        .foregroundStyle(Theme.textPrimary)
                     Spacer()
                     if !recorder.script.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        Text(tr("יש תסריט", "Script ready"))
-                            .font(.caption2)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2)
-                            .background(.white.opacity(0.1), in: Capsule())
-                            .foregroundStyle(.secondary)
+                        SRBadge(tr("יש תסריט", "Script ready"), tone: .success)
                     }
-                    Image(systemName: isPrompterExpanded ? "chevron.up" : "chevron.down")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(Theme.textSecondary)
+                        .rotationEffect(.degrees(isPrompterExpanded ? 180 : 0))
                 }
                 .contentShape(Rectangle())
             }
@@ -774,68 +723,67 @@ struct RecordView: View {
             if isPrompterExpanded {
                 Text(tr("גולל אוטומטית בפאנל הצף ליד המצלמה ומוחרג מההקלטה.",
                         "Scrolls in the floating panel near the camera and stays excluded from capture."))
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
+                    .font(Theme.Typo.caption)
+                    .foregroundStyle(Theme.textSecondary)
 
                 TextEditor(text: $recorder.script)
                     .font(.system(size: 14))
                     .frame(minHeight: 150, maxHeight: 210)
                     .scrollContentBackground(.hidden)
                     .padding(8)
-                    .background(.black.opacity(0.32), in: RoundedRectangle(cornerRadius: 10))
+                    .srSurface(radius: Theme.Radius.sm, style: .inset)
 
                 HStack {
-                    Text(tr("מהירות", "Speed")).font(.caption)
+                    Text(tr("מהירות", "Speed")).font(Theme.Typo.caption).foregroundStyle(Theme.textSecondary)
                     Slider(value: $recorder.prompterSpeed, in: 0.2...4.0)
                 }
                 HStack {
-                    Text(tr("גודל גופן", "Font size")).font(.caption)
+                    Text(tr("גודל גופן", "Font size")).font(Theme.Typo.caption).foregroundStyle(Theme.textSecondary)
                     Spacer()
                     Stepper("\(Int(recorder.prompterFontSize))", value: $recorder.prompterFontSize, in: 16...48, step: 2)
                         .labelsHidden()
                     Text("\(Int(recorder.prompterFontSize)) pt")
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
+                        .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                        .foregroundStyle(Theme.textSecondary)
                 }
                 Text(tr("אפשר להגיד בקול: \"קלוד מחק\" כדי לסמן מחיקה אוטומטית בעריכה.",
                         "Say \"Claude delete\" while recording to mark the last sentence for removal."))
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
+                    .font(Theme.Typo.caption)
+                    .foregroundStyle(Theme.textTertiary)
             }
         }
-        .padding(14)
-        .background(.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 16))
-        .overlay(RoundedRectangle(cornerRadius: 16).stroke(.white.opacity(0.08)))
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .srCard()
     }
 
     private var aiQuickStatusPill: some View {
         Button {
             showAIAuth = true
         } label: {
-            HStack(spacing: 10) {
+            HStack(spacing: Theme.Space.md) {
                 HStack(spacing: 4) {
                     ForEach(AIProviderKind.allCases) { p in
                         let st = aiAuth.status(for: p)
-                        Circle()
-                            .fill(st.authenticated ? Color.green : (st.installed ? Color.orange : Color.gray.opacity(0.5)))
-                            .frame(width: 7, height: 7)
+                        SRStatusDot(tone: st.authenticated ? .success : (st.installed ? .warning : .neutral), size: 7)
                     }
                 }
                 VStack(alignment: .leading, spacing: 1) {
                     Text(tr("\(aiAuth.connectedCount)/4 כלי AI מחוברים", "\(aiAuth.connectedCount)/4 AI tools connected"))
-                        .font(.caption.weight(.semibold))
-                    Text(tr("כלי פעיל: ", "Active: ") + aiAuth.selectedProvider.displayName)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
+                        .font(Theme.Typo.subheading)
+                        .foregroundStyle(Theme.textPrimary)
+                    Text(tr("כלי פעיל: ", "Active: ") + L.ltr(aiAuth.selectedProvider.displayName))
+                        .font(Theme.Typo.caption)
+                        .foregroundStyle(Theme.textSecondary)
                 }
                 Spacer()
-                Image(systemName: "chevron.right")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
+                Image(systemName: "chevron.forward")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(Theme.textTertiary)
             }
-            .padding(12)
-            .background(.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 14))
-            .overlay(RoundedRectangle(cornerRadius: 14).stroke(.white.opacity(0.08)))
+            .padding(Theme.Space.md)
+            .frame(maxWidth: .infinity)
+            .srHoverHighlight(radius: Theme.Radius.md)
+            .srSurface(radius: Theme.Radius.md, style: .flat)
         }
         .buttonStyle(.plain)
     }
@@ -847,6 +795,8 @@ struct RecordView: View {
             ForEach(options) { Text($0.name).tag($0.id) }
         } label: {
             Label(title, systemImage: icon)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
                 .frame(width: 92, alignment: .leading)
         }
     }
@@ -911,5 +861,79 @@ enum GradientSwatches {
             Swatch(id: "emerald", label: tr("אזמרגד", "Emerald"), colors: [Color(red: 0.05, green: 0.28, blue: 0.22), Color(red: 0.10, green: 0.48, blue: 0.32)]),
             Swatch(id: "purple", label: tr("סגול", "Purple"), colors: [Color(red: 0.22, green: 0.08, blue: 0.40), Color(red: 0.52, green: 0.16, blue: 0.58)])
         ]
+    }
+}
+
+// MARK: - Mic level children
+// Only these views observe MicMonitor, so level updates never re-render RecordView itself.
+
+private struct MicStartBridge: View {
+    @EnvironmentObject var mic: MicMonitor
+    let micID: String
+    let token: Int
+
+    var body: some View {
+        Color.clear
+            .frame(width: 0, height: 0)
+            .onChange(of: token) { _, _ in mic.start(deviceID: micID) }
+            .onChange(of: micID) { _, id in mic.start(deviceID: id) }
+    }
+}
+
+private struct MicCheckCard: View {
+    @EnvironmentObject var mic: MicMonitor
+    let isRecording: Bool
+    let isCapturing: Bool
+
+    var body: some View {
+        let hearing = mic.isHearingVoice || mic.level > 0.08
+        let dbText = mic.peakDB > -99 ? String(format: "%.0f dB", mic.peakDB) : "-∞ dB"
+
+        return VStack(alignment: .leading, spacing: Theme.Space.sm + 2) {
+            HStack(spacing: Theme.Space.sm) {
+                SRStatusDot(tone: hearing ? .success : (mic.running ? .warning : .neutral), size: 8, halo: hearing)
+                Text(hearing
+                     ? tr("מיקרופון קולט אותך היטב!", "Mic active — hearing you!")
+                     : (mic.running
+                        ? tr("דבר כדי לבדוק מיקרופון", "Speak to check your mic")
+                        : tr("מיקרופון לא מחובר", "Microphone inactive")))
+                    .font(Theme.Typo.subheading)
+                    .foregroundStyle(hearing ? Theme.success : Theme.textPrimary)
+                    .lineLimit(2)
+
+                Spacer(minLength: 4)
+
+                Text(dbText)
+                    .font(.system(size: 11, weight: .medium).monospacedDigit())
+                    .foregroundStyle(Theme.textSecondary)
+                    .environment(\.layoutDirection, .leftToRight)
+            }
+
+            LevelMeter(level: mic.level)
+                .frame(height: 6)
+
+            HStack {
+                Text(mic.deviceName.isEmpty ? tr("ברירת מחדל", "Default") : mic.deviceName)
+                    .font(Theme.Typo.caption)
+                    .foregroundStyle(Theme.textTertiary)
+                    .lineLimit(1)
+
+                Spacer()
+
+                if isRecording && isCapturing {
+                    SRBadge(tr("מקליט אודיו", "CAPTURE ON"), tone: .success)
+                }
+            }
+
+            Button {
+                AVCaptureDevice.showSystemUserInterface(.microphoneModes)
+            } label: {
+                Label(tr("בידוד קול של אפל (Voice Isolation)", "Apple Voice Isolation"), systemImage: "person.wave.2")
+            }
+            .buttonStyle(.sr(.ghost, size: .small))
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .srCard(padding: Theme.Space.lg, style: .flat, stroke: hearing ? Theme.success.opacity(0.45) : nil)
+        .animation(Theme.Motion.hover, value: hearing)
     }
 }

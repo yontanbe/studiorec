@@ -19,6 +19,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -37,6 +38,9 @@ INSTALL_DIR = HOME_DIR / ".studiorec"
 MAX_CHUNK_BYTES = 16 * 1024 * 1024
 MAX_UPLOAD_BYTES = 4 * 1024 * 1024 * 1024  # 4 GiB
 MAX_JSON_BYTES = 1024 * 1024
+MAX_LIST_ITEMS = 5000
+FFMPEG_TIMEOUT = 6 * 3600
+REQUEST_TIMEOUT = 300  # seconds of socket inactivity before a stalled client is dropped
 
 PROVIDERS = {
     "claude": {
@@ -88,6 +92,7 @@ ENGINE_COMMANDS = {
     "ai_clips",
     "render",
     "render_clips",
+    "export_audio",
     "all",
     "director_all",
 }
@@ -601,22 +606,30 @@ def run_ffmpeg_sync(ffmpeg_bin: str, *args, log_fn=None):
     cmd = [ffmpeg_bin, "-hide_banner", "-loglevel", "warning", "-nostdin", "-y", *map(str, args)]
     if log_fn:
         log_fn("$ " + " ".join(cmd[:8]) + (" ..." if len(cmd) > 8 else ""))
-    res = subprocess.run(
-        cmd,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        creationflags=quiet_flags(),
-    )
+    try:
+        res = subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=quiet_flags(),
+            timeout=FFMPEG_TIMEOUT,
+        )
+    except FileNotFoundError:
+        raise RequestError("ffmpeg is not installed.", 500)
+    except subprocess.TimeoutExpired:
+        raise RequestError("ffmpeg timed out.", 500)
     if res.stdout and log_fn:
         for line in res.stdout.splitlines():
             if line.strip():
                 log_fn(line)
     if res.returncode != 0:
-        raise RequestError(f"ffmpeg failed (exit {res.returncode}): {(res.stdout or '').strip()[-300:]}")
+        tail = (res.stdout or "").strip()[-300:]
+        hint = "Disk is full. " if "no space left" in tail.lower() else ""
+        raise RequestError(f"ffmpeg failed (exit {res.returncode}). {hint}{tail}")
 
 
 def build_web_preview(session: Path, ffmpeg_bin: str, ffprobe_bin: str, log_fn=None):
@@ -820,9 +833,12 @@ def sanitize_edit_update(current: dict, payload: dict) -> dict:
 
     for list_key in ("cuts", "animations", "chapters", "clips", "scene_changes"):
         if list_key in src:
-            if not isinstance(src[list_key], list):
+            items = src[list_key]
+            if not isinstance(items, list):
                 raise RequestError(f"Expected array for {list_key}.")
-            updated[list_key] = src[list_key]
+            if len(items) > MAX_LIST_ITEMS or not all(isinstance(i, dict) for i in items):
+                raise RequestError(f"{list_key} must be a list of at most {MAX_LIST_ITEMS} objects.")
+            updated[list_key] = items
 
     # Single cut toggle shorthand: {"cut_toggle": {"index": 0, "accepted": false}}
     if isinstance(payload.get("cut_toggle"), dict):
@@ -835,6 +851,32 @@ def sanitize_edit_update(current: dict, payload: dict) -> dict:
         updated["cuts"] = cuts
 
     return updated
+
+
+def kill_process_tree(proc: subprocess.Popen, grace: float = 5.0):
+    """Stop an engine job together with the ffmpeg/whisper children it started."""
+    if proc.poll() is not None:
+        return
+    try:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15,
+                           creationflags=quiet_flags())
+            return
+        os.killpg(proc.pid, signal.SIGTERM)  # the engine turns SIGTERM into a clean shutdown
+    except (OSError, subprocess.SubprocessError):
+        return
+
+    def reap():
+        try:
+            proc.wait(timeout=grace)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+
+    threading.Thread(target=reap, daemon=True).start()
 
 
 class Job:
@@ -852,6 +894,8 @@ class Job:
         self.lock = threading.Lock()
         self.started_at = time.time()
         self.finished_at: float | None = None
+        self.proc: subprocess.Popen | None = None
+        self.cancelled = False
 
     def append_log(self, line: str):
         clean = line.rstrip("\r\n")[:4000]
@@ -884,6 +928,7 @@ class Job:
         env = {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUNBUFFERED": "1"}
         self.append_log(f"> {' '.join(args)}")
         try:
+            # Own process group on POSIX so a cancel reaches ffmpeg/whisper, not just the engine.
             proc = subprocess.Popen(
                 args,
                 stdin=subprocess.DEVNULL,
@@ -894,7 +939,12 @@ class Job:
                 errors="replace",
                 env=env,
                 creationflags=quiet_flags(),
+                start_new_session=os.name != "nt",
             )
+            with self.lock:
+                self.proc = proc
+            if self.cancelled:
+                kill_process_tree(proc)
             assert proc.stdout is not None
             buf = ""
             while True:
@@ -918,7 +968,7 @@ class Job:
                     self.result = {"session": self.session_name, "cmd": self.cmd}
                 else:
                     self.ok = False
-                    self.error = f"Engine exited with code {rc}"
+                    self.error = "Cancelled" if self.cancelled else f"Engine exited with code {rc}"
             if rc != 0:
                 self.append_log(f"ERROR: Engine exited with code {rc}")
         except (OSError, subprocess.SubprocessError) as exc:
@@ -928,6 +978,16 @@ class Job:
                 self.error = str(exc)
                 self.finished_at = time.time()
             self.append_log(f"ERROR: {exc}")
+
+    def cancel(self) -> bool:
+        with self.lock:
+            if not self.running:
+                return False
+            self.cancelled = True
+            proc = self.proc
+        if proc is not None:
+            kill_process_tree(proc)
+        return True
 
     def run_callable(self, fn):
         try:
@@ -955,6 +1015,13 @@ class StudioServer(ThreadingHTTPServer):
         self.root.mkdir(parents=True, exist_ok=True)
         self.incoming = self.root / ".incoming"
         self.incoming.mkdir(exist_ok=True)
+        # Uploads interrupted by a crash or a force-quit leave multi-GB staging folders behind.
+        for stale in self.incoming.glob("up-*"):
+            try:
+                if time.time() - stale.stat().st_mtime > 3600:
+                    shutil.rmtree(stale, ignore_errors=True)
+            except OSError:
+                pass
         self.ffmpeg, self.ffprobe = pick_ffmpeg()
         self.engine = resolve_engine_script()
         self.engine_python = resolve_engine_python()
@@ -985,6 +1052,15 @@ class StudioServer(ThreadingHTTPServer):
             self._prune_jobs_locked()
             threading.Thread(target=job.run_callable, args=(fn,), daemon=True).start()
             return job
+
+    def shutdown_jobs(self):
+        with self.lock:
+            running = [j for j in self.jobs.values() if j.running]
+        for job in running:
+            job.cancel()
+        deadline = time.time() + 8
+        while time.time() < deadline and any(j.running for j in running):
+            time.sleep(0.1)
 
     def _prune_jobs_locked(self):
         if len(self.jobs) > 100:
@@ -1154,7 +1230,7 @@ def finalize_media_session(
             raise RequestError("No video file provided in upload.")
         run_ffmpeg_sync(
             ff,
-            "-fflags", "+genpts",
+            "-protocol_whitelist", "file", "-fflags", "+genpts",
             "-i", import_file,
             "-map", "0:v:0",
             "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
@@ -1164,7 +1240,7 @@ def finalize_media_session(
         )
         if media_has_audio(fp, import_file):
             run_ffmpeg_sync(
-                ff, "-i", import_file, "-map", "0:a:0", "-ac", "1", "-ar", "48000",
+                ff, "-protocol_whitelist", "file", "-i", import_file, "-map", "0:a:0", "-ac", "1", "-ar", "48000",
                 "-c:a", "pcm_s24le", staging / "mic.wav",
             )
     else:
@@ -1176,7 +1252,7 @@ def finalize_media_session(
         if screen_in:
             run_ffmpeg_sync(
                 ff,
-                "-fflags", "+genpts",
+                "-protocol_whitelist", "file", "-fflags", "+genpts",
                 "-i", screen_in,
                 "-map", "0:v:0",
                 "-map", "0:a:0?" if mic_in else "-0:a?",
@@ -1189,7 +1265,7 @@ def finalize_media_session(
         if camera_in:
             run_ffmpeg_sync(
                 ff,
-                "-fflags", "+genpts",
+                "-protocol_whitelist", "file", "-fflags", "+genpts",
                 "-i", camera_in,
                 "-map", "0:v:0",
                 "-an",
@@ -1203,12 +1279,12 @@ def finalize_media_session(
             dur = media_duration(fp, primary)
             dur_args = ("-af", "apad", "-t", f"{dur:.6f}") if dur else ()
             run_ffmpeg_sync(
-                ff, "-i", mic_in, "-map", "0:a:0", "-ac", "1", "-ar", "48000",
+                ff, "-protocol_whitelist", "file", "-i", mic_in, "-map", "0:a:0", "-ac", "1", "-ar", "48000",
                 *dur_args, "-c:a", "pcm_s24le", staging / "mic.wav",
             )
         elif screen_in and media_has_audio(fp, screen_in):
             run_ffmpeg_sync(
-                ff, "-i", screen_in, "-map", "0:a:0", "-ac", "1", "-ar", "48000",
+                ff, "-protocol_whitelist", "file", "-i", screen_in, "-map", "0:a:0", "-ac", "1", "-ar", "48000",
                 "-c:a", "pcm_s24le", staging / "mic.wav",
             )
 
@@ -1256,14 +1332,22 @@ def finalize_media_session(
         p.unlink(missing_ok=True)
 
     # Run studiorec_engine.py prepare
-    subprocess.run(
-        [server.engine_python, str(server.engine), "prepare", str(staging)],
-        check=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        creationflags=quiet_flags(),
-    )
+    try:
+        prepared = subprocess.run(
+            [server.engine_python, str(server.engine), "prepare", str(staging)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=quiet_flags(),
+            timeout=1800,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise RequestError(f"Could not prepare the recording: {exc}", 500)
+    if prepared.returncode:
+        raise RequestError(f"Could not prepare the recording: {(prepared.stdout or '').strip()[-300:]}", 422)
 
     # Apply requested settings on top of edit.json
     edit = read_json(staging / "edit.json", dict(DEFAULT_EDIT))
@@ -1284,6 +1368,7 @@ def finalize_media_session(
 
 class Handler(BaseHTTPRequestHandler):
     server: StudioServer
+    timeout = REQUEST_TIMEOUT
 
     def log_message(self, _format, *_args):
         pass
@@ -1466,11 +1551,22 @@ class Handler(BaseHTTPRequestHandler):
             segs = payload.get("segments")
             if not isinstance(segs, list):
                 raise RequestError("Expected segments array.")
+            if len(segs) > MAX_LIST_ITEMS * 10:
+                raise RequestError("Too many segments.", 413)
             cleaned = []
             for sg in segs:
                 if isinstance(sg, dict) and "start" in sg and "end" in sg and "text" in sg:
-                    cleaned.append({"start": float(sg["start"]), "end": float(sg["end"]), "text": str(sg["text"])})
-            write_json(sdir / "segments.json", cleaned)
+                    try:
+                        start, end = float(sg["start"]), float(sg["end"])
+                    except (TypeError, ValueError, OverflowError):
+                        raise RequestError("Segment start/end must be numbers.")
+                    if not (math.isfinite(start) and math.isfinite(end)) or start < 0 or end < start:
+                        raise RequestError("Segment times must be finite with 0 <= start <= end.")
+                    cleaned.append({"start": start, "end": end, "text": str(sg["text"])[:2000]})
+            with self.server.lock:
+                if any(j.running and j.session_name == sdir.name for j in self.server.jobs.values()):
+                    raise RequestError("Wait for running session job to finish before editing.", 409)
+                write_json(sdir / "segments.json", cleaned)
             return self.send_json({"ok": True, "segments": cleaned})
 
         # POST /api/upload
@@ -1507,6 +1603,15 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 shutil.rmtree(staging, ignore_errors=True)
                 raise
+
+        # POST /api/job/<id>/cancel
+        if path.startswith("/api/job/") and path.endswith("/cancel"):
+            jid = unquote(path[len("/api/job/"):-len("/cancel")])
+            with self.server.lock:
+                job = self.server.jobs.get(jid)
+            if not job:
+                raise RequestError("Job not found.", 404)
+            return self.send_json({"ok": True, "cancelled": job.cancel()})
 
         # POST /api/run
         if path == "/api/run":
@@ -1549,7 +1654,8 @@ class Handler(BaseHTTPRequestHandler):
 
             instruction = data.get("instruction")
             if isinstance(instruction, str) and instruction.strip():
-                args.extend(["--instruction", instruction.strip()[:10000]])
+                # `=` form: an instruction that starts with "-" must not be parsed as an option.
+                args.append("--instruction=" + instruction.strip()[:10000])
 
             clip_id = data.get("clip_id") or data.get("clip")
             if clip_id is not None:
@@ -1598,6 +1704,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(content_len))
             self.send_header("Accept-Ranges", "bytes")
             self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
             if status == 206:
                 self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
             if download:
@@ -3001,7 +3108,7 @@ function renderClipsGrid() {
       <div class="card clip-card">
         <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
           <span class="badge ${isStory ? "badge-pink" : "badge-amber"}">${escapeHtml(clip.id)} · ${Math.round(clip.end - clip.start)}s</span>
-          <span class="badge badge-green">⭐ ${clip.score || 85}/100</span>
+          <span class="badge badge-green">⭐ ${Math.round(Number(clip.score)) || 85}/100</span>
         </div>
         <div class="clip-hook ${isStory ? "story" : ""}">${escapeHtml(clip.hook || clip.title)}</div>
         <div>
@@ -3010,7 +3117,7 @@ function renderClipsGrid() {
         </div>
         <div class="clip-video-box">${mediaHtml}</div>
         <div style="display:flex;gap:6px;flex-wrap:wrap;">
-          <button class="btn-primary btn-sm" style="flex:1;" onclick="runEngine('render_clips', {clip_id:'${escapeHtml(clip.id)}'})">${t("render_clip")}</button>
+          <button class="btn-primary btn-sm" style="flex:1;" data-clip="${escapeHtml(clip.id)}" onclick="runEngine('render_clips', {clip_id:this.dataset.clip})">${t("render_clip")}</button>
           ${clip.output_file ? `<a href="${baseUrl}/${clip.output_file.split("/").map(encodeURIComponent).join("/")}?download=1" style="text-decoration:none;"><button class="btn-success btn-sm" type="button">${t("dl_clip")}</button></a>` : ""}
           <button class="btn-sm" onclick="switchTab('studio');seekTo(${Number(clip.start)})">${t("jump_master")}</button>
         </div>
@@ -3140,7 +3247,7 @@ function renderAiCards() {
         <div style="color:var(--muted);font-size:12px;min-height:18px;">${escapeHtml(p.detail)}</div>
         <div class="cmd-box">
           <span>$ ${escapeHtml(p.login_command)}</span>
-          <button class="btn-sm" onclick="copyText('${escapeHtml(p.login_command)}')">${t("copy_cmd")}</button>
+          <button class="btn-sm" data-copy="${escapeHtml(p.login_command)}" onclick="copyText(this.dataset.copy)">${t("copy_cmd")}</button>
         </div>
         <div style="font-size:11px;color:var(--dim);font-family:var(--mono);word-break:break-all;">
           Install: ${escapeHtml(p.install_hint)}
@@ -3149,7 +3256,7 @@ function renderAiCards() {
           <button class="${isSelected ? "btn-primary" : ""} btn-sm" style="flex:1;" onclick="selectAiProvider('${p.id}')">
             ${isSelected ? "✓ " + t("active_provider") : t("use_provider")}
           </button>
-          <button class="btn-sm" onclick="copyText('${escapeHtml(p.install_hint)}')">📋 Install</button>
+          <button class="btn-sm" data-copy="${escapeHtml(p.install_hint)}" onclick="copyText(this.dataset.copy)">📋 Install</button>
         </div>
       </div>`;
   }).join("");
@@ -3568,11 +3675,21 @@ def main():
     print(f"StudioRec Web Studio listening at {url} (sessions: {root})", flush=True)
     if args.open:
         threading.Timer(0.35, lambda: webbrowser.open(url)).start()
+    def stop(_signum, _frame):
+        raise KeyboardInterrupt
+
+    for name in ("SIGTERM", "SIGHUP", "SIGBREAK"):
+        if hasattr(signal, name):
+            try:
+                signal.signal(getattr(signal, name), stop)
+            except (ValueError, OSError):
+                pass
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         print("\nShutting down StudioRec Web Studio.")
     finally:
+        server.shutdown_jobs()  # never leave an engine/ffmpeg running without a server
         server.server_close()
 
 

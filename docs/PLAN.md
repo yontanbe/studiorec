@@ -18,7 +18,7 @@
 - כל הקלטה היא תיקייה: ~/Movies/StudioRec/<תאריך>/ עם screen.mov, camera.mov, mic.wav, session.json
 
 ### 2. מנוע עיבוד (engine/studiorec_engine.py)
-- enhance: שרשרת סאונד אולפן. DeepFilterNet לניקוי רעשים, פילטר נמוכים 80Hz, EQ לקול, דה-אסר, קומפרסור, נירמול עוצמה ל-16 LUFS
+- enhance: שרשרת סאונד אולפן. ניקוי רעשים עם noisereduce (DeepFilterNet אופציונלי, רק אם מותקן), פילטר נמוכים 80Hz, EQ לקול, דה-אסר, קומפרסור, נירמול עוצמה ל-16 LUFS
 - transcribe: whisper.cpp עם מודל ivrit.ai turbo לעברית, או מודל רגיל לאנגלית, תוצאה ב-SRT ו-JSON עם זמנים למילה
 - silence: הסרת שתיקות ארוכות ושגיאות לפי תמלול
 - render: פריסה, כתוביות צרובות, פתיח וסיום, ייצוא mp4

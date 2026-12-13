@@ -43,14 +43,49 @@ enum BackgroundMode: String, Codable, CaseIterable, Identifiable {
     }
 }
 
+enum BackgroundEdge: String, Codable, CaseIterable, Identifiable {
+    case tight, normal, soft
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .tight: return tr("צמוד", "Tight")
+        case .normal: return tr("רגיל", "Normal")
+        case .soft: return tr("רך", "Soft")
+        }
+    }
+}
+
 struct BackgroundConfig: Codable, Equatable, Hashable {
     var mode: BackgroundMode = .none
-    var blurStrength: Double = 0.65      // 0.15 ... 1.0
+    var blurStrength: Double = 0.85      // 0.15 ... 1.0
     var gradientPreset: String = "ocean" // midnight, ocean, sunset, emerald, purple
     var imagePath: String? = nil
+    /// How tightly the person cut-out hugs the body. Tight keeps only the person sharp.
+    var edge: BackgroundEdge = .tight
+
+    init(mode: BackgroundMode = .none, blurStrength: Double = 0.85, gradientPreset: String = "ocean",
+         imagePath: String? = nil, edge: BackgroundEdge = .tight) {
+        self.mode = mode
+        self.blurStrength = blurStrength
+        self.gradientPreset = gradientPreset
+        self.imagePath = imagePath
+        self.edge = edge
+    }
+
+    enum CodingKeys: String, CodingKey { case mode, blurStrength, gradientPreset, imagePath, edge }
+
+    /// Lenient: missing or unknown values fall back to defaults instead of failing the whole decode.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        mode = (try? c.decode(BackgroundMode.self, forKey: .mode)) ?? .none
+        blurStrength = (try? c.decode(Double.self, forKey: .blurStrength)) ?? 0.85
+        gradientPreset = (try? c.decode(String.self, forKey: .gradientPreset)) ?? "ocean"
+        imagePath = try? c.decodeIfPresent(String.self, forKey: .imagePath)
+        edge = (try? c.decode(BackgroundEdge.self, forKey: .edge)) ?? .tight
+    }
 
     var key: String {
-        "\(mode.rawValue)|\(String(format: "%.2f", blurStrength))|\(gradientPreset)|\(imagePath ?? "")"
+        "\(mode.rawValue)|\(String(format: "%.2f", blurStrength))|\(gradientPreset)|\(imagePath ?? "")|\(edge.rawValue)"
     }
 }
 
@@ -291,13 +326,24 @@ struct RecSession: Identifiable, Hashable {
             || !has("edit.json")
     }
 
+    // Built once: the sidebar asks for every title on each render, and DateFormatter is expensive to create.
+    private nonisolated(unsafe) static let folderDateFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd_HH-mm-ss"
+        return formatter
+    }()
+    private nonisolated(unsafe) static let displayDateFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "d.M.yy  HH:mm"
+        return formatter
+    }()
+
     var title: String {
-        let inF = DateFormatter()
-        inF.dateFormat = "yyyy-MM-dd_HH-mm-ss"
-        guard let d = inF.date(from: url.lastPathComponent) else { return url.lastPathComponent }
-        let outF = DateFormatter()
-        outF.dateFormat = "d.M.yy  HH:mm"
-        return outF.string(from: d)
+        // Collision-suffixed folders ("2026-01-01_10-00-00-2") still show their time.
+        let name = String(url.lastPathComponent.prefix(19))
+        guard let d = Self.folderDateFormatter.date(from: name) else { return url.lastPathComponent }
+        return Self.displayDateFormatter.string(from: d)
     }
 
     var meta: SessionMeta? {
@@ -424,6 +470,32 @@ struct SocialClip: Identifiable, Codable, Equatable, Hashable {
     }
 }
 
+/// Decodes a field and falls back to nil when it is missing or has the wrong type, so one bad
+/// value in a hand-edited or older file cannot discard the rest of the document.
+private extension KeyedDecodingContainer {
+    func lenient<T: Decodable>(_ type: T.Type, _ key: Key) -> T? {
+        (try? decodeIfPresent(type, forKey: key)) ?? nil
+    }
+
+    /// Arrays drop the elements that fail to decode instead of failing as a whole.
+    func lenientArray<T: Decodable>(_ type: T.Type, _ key: Key) -> [T]? {
+        guard contains(key), var list = try? nestedUnkeyedContainer(forKey: key) else { return nil }
+        var result: [T] = []
+        while !list.isAtEnd {
+            if let item = try? list.decode(T.self) {
+                result.append(item)
+            } else {
+                _ = try? list.decode(DiscardedValue.self)
+            }
+        }
+        return result
+    }
+}
+
+private struct DiscardedValue: Decodable {
+    init(from decoder: Decoder) throws {}
+}
+
 /// הגדרות עריכה של הקלטה. נשמר ב edit.json ומנוע העיבוד קורא אותו.
 struct EditState: Codable, Equatable {
     var layout = "loom"
@@ -461,7 +533,7 @@ struct EditState: Codable, Equatable {
     var logoSize = 0.12
     var logoOpacity = 0.85
     var background = "none"
-    var backgroundBlur = 0.65
+    var backgroundBlur = 0.85
     var backgroundPreset = "ocean"
     var backgroundImage: String? = nil
 
@@ -493,43 +565,43 @@ struct EditState: Codable, Equatable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         var e = EditState()
-        e.layout = try c.decodeIfPresent(String.self, forKey: .layout) ?? e.layout
-        e.stageTheme = try c.decodeIfPresent(String.self, forKey: .stageTheme) ?? e.stageTheme
-        e.camShape = try c.decodeIfPresent(String.self, forKey: .camShape) ?? e.camShape
-        e.screenPadding = try c.decodeIfPresent(Double.self, forKey: .screenPadding) ?? e.screenPadding
-        e.screenRadius = try c.decodeIfPresent(Double.self, forKey: .screenRadius) ?? e.screenRadius
-        e.fps = try c.decodeIfPresent(Int.self, forKey: .fps) ?? e.fps
-        e.includeSystemAudio = try c.decodeIfPresent(Bool.self, forKey: .includeSystemAudio) ?? e.includeSystemAudio
-        e.sfxEnabled = try c.decodeIfPresent(Bool.self, forKey: .sfxEnabled) ?? e.sfxEnabled
-        e.aiProvider = try c.decodeIfPresent(String.self, forKey: .aiProvider) ?? e.aiProvider
-        e.lang = try c.decodeIfPresent(String.self, forKey: .lang) ?? e.lang
-        e.captions = try c.decodeIfPresent(Bool.self, forKey: .captions) ?? e.captions
-        e.captionStyle = try c.decodeIfPresent(String.self, forKey: .captionStyle) ?? e.captionStyle
-        e.removeSilence = try c.decodeIfPresent(Bool.self, forKey: .removeSilence) ?? e.removeSilence
-        e.enhance = try c.decodeIfPresent(Bool.self, forKey: .enhance) ?? e.enhance
-        e.voiceCommands = try c.decodeIfPresent(Bool.self, forKey: .voiceCommands) ?? e.voiceCommands
-        e.claudeAuto = try c.decodeIfPresent(Bool.self, forKey: .claudeAuto) ?? e.claudeAuto
-        e.camX = try c.decodeIfPresent(Double.self, forKey: .camX) ?? e.camX
-        e.camY = try c.decodeIfPresent(Double.self, forKey: .camY) ?? e.camY
-        e.camSize = try c.decodeIfPresent(Double.self, forKey: .camSize) ?? e.camSize
-        e.trimStart = try c.decodeIfPresent(Double.self, forKey: .trimStart) ?? e.trimStart
-        e.trimEnd = try c.decodeIfPresent(Double.self, forKey: .trimEnd)
-        e.cuts = try c.decodeIfPresent([Cut].self, forKey: .cuts) ?? e.cuts
-        e.animations = try c.decodeIfPresent([OverlayAnimation].self, forKey: .animations) ?? e.animations
-        e.sceneChanges = try c.decodeIfPresent([SceneEvent].self, forKey: .sceneChanges) ?? e.sceneChanges
-        e.chapters = try c.decodeIfPresent([ChapterMark].self, forKey: .chapters) ?? e.chapters
-        e.clips = try c.decodeIfPresent([SocialClip].self, forKey: .clips) ?? e.clips
-        e.aiSummary = try c.decodeIfPresent(String.self, forKey: .aiSummary)
-        e.intro = try c.decodeIfPresent(String.self, forKey: .intro)
-        e.outro = try c.decodeIfPresent(String.self, forKey: .outro)
-        e.logo = try c.decodeIfPresent(String.self, forKey: .logo)
-        e.logoPos = try c.decodeIfPresent(String.self, forKey: .logoPos) ?? e.logoPos
-        e.logoSize = try c.decodeIfPresent(Double.self, forKey: .logoSize) ?? e.logoSize
-        e.logoOpacity = try c.decodeIfPresent(Double.self, forKey: .logoOpacity) ?? e.logoOpacity
-        e.background = try c.decodeIfPresent(String.self, forKey: .background) ?? e.background
-        e.backgroundBlur = try c.decodeIfPresent(Double.self, forKey: .backgroundBlur) ?? e.backgroundBlur
-        e.backgroundPreset = try c.decodeIfPresent(String.self, forKey: .backgroundPreset) ?? e.backgroundPreset
-        e.backgroundImage = try c.decodeIfPresent(String.self, forKey: .backgroundImage)
+        e.layout = c.lenient(String.self, .layout) ?? e.layout
+        e.stageTheme = c.lenient(String.self, .stageTheme) ?? e.stageTheme
+        e.camShape = c.lenient(String.self, .camShape) ?? e.camShape
+        e.screenPadding = c.lenient(Double.self, .screenPadding) ?? e.screenPadding
+        e.screenRadius = c.lenient(Double.self, .screenRadius) ?? e.screenRadius
+        e.fps = c.lenient(Int.self, .fps) ?? e.fps
+        e.includeSystemAudio = c.lenient(Bool.self, .includeSystemAudio) ?? e.includeSystemAudio
+        e.sfxEnabled = c.lenient(Bool.self, .sfxEnabled) ?? e.sfxEnabled
+        e.aiProvider = c.lenient(String.self, .aiProvider) ?? e.aiProvider
+        e.lang = c.lenient(String.self, .lang) ?? e.lang
+        e.captions = c.lenient(Bool.self, .captions) ?? e.captions
+        e.captionStyle = c.lenient(String.self, .captionStyle) ?? e.captionStyle
+        e.removeSilence = c.lenient(Bool.self, .removeSilence) ?? e.removeSilence
+        e.enhance = c.lenient(Bool.self, .enhance) ?? e.enhance
+        e.voiceCommands = c.lenient(Bool.self, .voiceCommands) ?? e.voiceCommands
+        e.claudeAuto = c.lenient(Bool.self, .claudeAuto) ?? e.claudeAuto
+        e.camX = c.lenient(Double.self, .camX) ?? e.camX
+        e.camY = c.lenient(Double.self, .camY) ?? e.camY
+        e.camSize = c.lenient(Double.self, .camSize) ?? e.camSize
+        e.trimStart = c.lenient(Double.self, .trimStart) ?? e.trimStart
+        e.trimEnd = c.lenient(Double.self, .trimEnd)
+        e.cuts = c.lenientArray(Cut.self, .cuts) ?? e.cuts
+        e.animations = c.lenientArray(OverlayAnimation.self, .animations) ?? e.animations
+        e.sceneChanges = c.lenientArray(SceneEvent.self, .sceneChanges) ?? e.sceneChanges
+        e.chapters = c.lenientArray(ChapterMark.self, .chapters) ?? e.chapters
+        e.clips = c.lenientArray(SocialClip.self, .clips) ?? e.clips
+        e.aiSummary = c.lenient(String.self, .aiSummary)
+        e.intro = c.lenient(String.self, .intro)
+        e.outro = c.lenient(String.self, .outro)
+        e.logo = c.lenient(String.self, .logo)
+        e.logoPos = c.lenient(String.self, .logoPos) ?? e.logoPos
+        e.logoSize = c.lenient(Double.self, .logoSize) ?? e.logoSize
+        e.logoOpacity = c.lenient(Double.self, .logoOpacity) ?? e.logoOpacity
+        e.background = c.lenient(String.self, .background) ?? e.background
+        e.backgroundBlur = c.lenient(Double.self, .backgroundBlur) ?? e.backgroundBlur
+        e.backgroundPreset = c.lenient(String.self, .backgroundPreset) ?? e.backgroundPreset
+        e.backgroundImage = c.lenient(String.self, .backgroundImage)
         self = e
     }
 
@@ -546,15 +618,18 @@ struct EditState: Codable, Equatable {
     }
 
     static func load(_ s: RecSession) -> EditState {
-        guard let data = try? Data(contentsOf: s.file("edit.json")),
-              let e = try? JSONDecoder().decode(EditState.self, from: data) else { return EditState() }
-        return e
+        guard let data = try? Data(contentsOf: s.file("edit.json")) else { return EditState() }
+        if let e = try? JSONDecoder().decode(EditState.self, from: data) { return e }
+        // Unreadable file: keep a copy so the next save does not destroy what could still be recovered.
+        SessionFiles.quarantine(s.file("edit.json"))
+        return EditState()
     }
 
     func save(_ s: RecSession) {
         let enc = JSONEncoder()
         enc.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try? enc.encode(self).write(to: s.file("edit.json"))
+        // Atomic: a crash or full disk mid-write must not leave a truncated edit.json behind.
+        try? enc.encode(self).write(to: s.file("edit.json"), options: .atomic)
     }
 
     var backgroundKey: String {
@@ -570,19 +645,32 @@ struct Segment: Codable, Equatable {
 
 enum Segments {
     static func load(_ s: RecSession) -> [Segment] {
-        guard let data = try? Data(contentsOf: s.file("segments.json")),
-              let segs = try? JSONDecoder().decode([Segment].self, from: data) else { return [] }
-        return segs
+        guard let data = try? Data(contentsOf: s.file("segments.json")) else { return [] }
+        if let segs = try? JSONDecoder().decode([Segment].self, from: data) { return segs }
+        SessionFiles.quarantine(s.file("segments.json"))
+        return []
     }
 
     static func save(_ segs: [Segment], _ s: RecSession) {
         let enc = JSONEncoder()
         enc.outputFormatting = [.prettyPrinted]
-        try? enc.encode(segs).write(to: s.file("segments.json"))
+        try? enc.encode(segs).write(to: s.file("segments.json"), options: .atomic)
     }
 }
 
+/// Never traps: NaN, infinity and out-of-range values (a corrupt duration) render as 0:00.
 func timeString(_ t: Double) -> String {
-    let s = max(0, Int(t))
+    let s = t.isFinite ? Int(max(0, min(t, 359_999))) : 0
     return String(format: "%d:%02d", s / 60, s % 60)
+}
+
+enum SessionFiles {
+    /// Copies an undecodable file next to itself (once per file) so it can be inspected or restored.
+    static func quarantine(_ url: URL) {
+        let backup = url.deletingLastPathComponent()
+            .appendingPathComponent(url.lastPathComponent + ".corrupt")
+        let files = FileManager.default
+        guard !files.fileExists(atPath: backup.path) else { return }
+        try? files.copyItem(at: url, to: backup)
+    }
 }

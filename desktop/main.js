@@ -1,5 +1,5 @@
 const { app, BrowserWindow, desktopCapturer, session, shell } = require('electron');
-const { spawn } = require('child_process');
+const { spawn, spawnSync } = require('child_process');
 const http = require('http');
 const os = require('os');
 const path = require('path');
@@ -27,13 +27,15 @@ function resolvePython() {
 }
 
 function resolveStudioWebScript() {
+  // The engine bundled with this build always matches the shell; a copy in ~/.studiorec is only a
+  // fallback, otherwise an old installed engine would shadow every update.
   const candidates = [
-    path.join(os.homedir(), '.studiorec', 'engine', 'studio_web.py'),
-    path.join(process.resourcesPath || '', 'engine', 'studio_web.py'),
+    process.resourcesPath ? path.join(process.resourcesPath, 'engine', 'studio_web.py') : null,
     path.join(__dirname, '..', 'engine', 'studio_web.py'),
-  ];
+    path.join(os.homedir(), '.studiorec', 'engine', 'studio_web.py'),
+  ].filter(Boolean);
   for (const c of candidates) {
-    if (c && fs.existsSync(c)) return c;
+    if (fs.existsSync(c)) return c;
   }
   return candidates[candidates.length - 1];
 }
@@ -60,10 +62,18 @@ function startBackend() {
 }
 
 function stopBackend() {
-  if (pyProc) {
-    try { pyProc.kill(); } catch {}
-    pyProc = null;
-  }
+  const proc = pyProc;
+  pyProc = null;
+  if (!proc) return;
+  try {
+    if (process.platform === 'win32' && proc.pid) {
+      // TerminateProcess cannot be handled by Python: take the whole tree down so a running
+      // render does not keep ffmpeg alive after the window is closed.
+      spawnSync('taskkill', ['/PID', String(proc.pid), '/T', '/F'], { stdio: 'ignore', timeout: 10000 });
+    } else {
+      proc.kill('SIGTERM'); // studio_web cancels its running jobs on SIGTERM
+    }
+  } catch {}
 }
 
 function waitForServer(timeoutMs = 15000) {
@@ -155,7 +165,39 @@ async function createWindow() {
   await mainWindow.loadURL(SERVER_URL);
 }
 
+const OWN_ORIGINS = new Set([SERVER_URL]);
+
+function originOf(value) {
+  try {
+    return new globalThis.URL(value).origin;
+  } catch {
+    return '';
+  }
+}
+
+const gotLock = app.requestSingleInstanceLock();
+if (!gotLock) {
+  // A second copy would fight the first one for the port and kill its backend on exit.
+  app.quit();
+} else {
+  app.on('second-instance', () => {
+    if (mainWindow) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.focus();
+    }
+  });
+}
+
 app.whenReady().then(async () => {
+  if (!gotLock) return; // quitting: do not start a second backend
+  // Only the StudioRec page may use the camera, microphone, screen capture or clipboard.
+  const allowed = new Set(['media', 'display-capture', 'clipboard-sanitized-write', 'fullscreen']);
+  session.defaultSession.setPermissionRequestHandler((contents, permission, callback, details) => {
+    const origin = originOf((details && details.requestingUrl) || contents.getURL());
+    callback(OWN_ORIGINS.has(origin) && allowed.has(permission));
+  });
+  session.defaultSession.setPermissionCheckHandler((contents, permission, requestingOrigin) =>
+    OWN_ORIGINS.has(originOf(requestingOrigin)) && allowed.has(permission));
   session.defaultSession.setDisplayMediaRequestHandler(async (req, callback) => {
     let origin = '';
     try {
@@ -172,7 +214,11 @@ app.whenReady().then(async () => {
     }
     try {
       const sources = await desktopCapturer.getSources({ types: ['screen', 'window'] });
-      callback({ video: sources[0], audio: 'loopback' });
+      if (!sources.length) return callback({});
+      // System-audio loopback only exists on Windows; elsewhere the request would be rejected.
+      const reply = { video: sources[0] };
+      if (process.platform === 'win32') reply.audio = 'loopback';
+      callback(reply);
     } catch {
       callback({});
     }

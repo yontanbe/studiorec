@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# shellcheck disable=SC2154  # mamba_platform, scratch and repo are set by the platform installer that sources this file
 set -euo pipefail
 
 STUDIOREC_ROOT="$HOME/.studiorec"
@@ -23,10 +24,10 @@ studiorec_ffmpeg_works() {
   filters=$("$1" -hide_banner -filters 2>/dev/null) || return 1
   encoders=$("$1" -hide_banner -encoders 2>/dev/null) || return 1
   for filter in subtitles loudnorm deesser; do
-    [[ "$filters" =~ [[:space:]]$filter[[:space:]] ]] || return 1
+    [[ "$filters" =~ [[:space:]]${filter}[[:space:]] ]] || return 1
   done
   for codec in libx264 libx265; do
-    [[ "$encoders" =~ [[:space:]]$codec[[:space:]] ]] || return 1
+    [[ "$encoders" =~ [[:space:]]${codec}[[:space:]] ]] || return 1
   done
 }
 
@@ -34,7 +35,7 @@ studiorec_conda_install() {
   local prefix="$1" manager="$STUDIOREC_ROOT/bin/micromamba" action=create
   shift
   if [[ ! -x "$manager" ]]; then
-    curl -fL --retry 3 "https://micro.mamba.pm/api/micromamba/$mamba_platform/latest" -o "$scratch/mamba.tar.bz2"
+    curl -fL --proto '=https' --tlsv1.2 --retry 3 "https://micro.mamba.pm/api/micromamba/$mamba_platform/latest" -o "$scratch/mamba.tar.bz2"
     tar -xjf "$scratch/mamba.tar.bz2" -C "$scratch" bin/micromamba
     install -m 755 "$scratch/bin/micromamba" "$manager"
   fi
@@ -76,12 +77,28 @@ studiorec_build_whisper() {
   ln -sfn "$STUDIOREC_ROOT/bin/whisper-cli" "$HOME/.local/bin/whisper-cli"
 }
 
+studiorec_sha256() {
+  if command -v shasum >/dev/null; then shasum -a 256 "$1" | cut -d' ' -f1; else sha256sum "$1" | cut -d' ' -f1; fi
+}
+
 studiorec_model() {
-  local dest="$STUDIOREC_ROOT/models/$1" url="$2"
+  local dest="$STUDIOREC_ROOT/models/$1" url="$2" expected="" actual
   [[ ! -s "$dest" ]] || return 0
-  if ! curl -fL --retry 3 --continue-at - -o "$dest.part" "$url"; then
+  # Hugging Face publishes each LFS file's SHA-256 as the x-linked-etag header.
+  expected="$(curl -sI --proto '=https' --tlsv1.2 "$url" | tr -d '\r' | awk -F'"' 'tolower($1) ~ /^x-linked-etag:/ {print $2; exit}')" || expected=""
+  if ! curl -fL --proto '=https' --tlsv1.2 --retry 3 --continue-at - -o "$dest.part" "$url"; then
     # An expired redirect or a server without byte ranges can invalidate a partial download.
-    curl -fL --retry 3 -o "$dest.part" "$url"
+    curl -fL --proto '=https' --tlsv1.2 --retry 3 -o "$dest.part" "$url"
+  fi
+  if [[ "$expected" =~ ^[0-9a-fA-F]{64}$ ]]; then
+    actual="$(studiorec_sha256 "$dest.part")"
+    if [[ "$actual" != "$expected" ]]; then
+      rm -f "$dest.part"
+      echo "Checksum mismatch for $1 (expected $expected, got $actual). Download discarded; rerun the installer." >&2
+      return 1
+    fi
+  else
+    echo "Warning: no published checksum for $1; skipping integrity check." >&2
   fi
   mv "$dest.part" "$dest"
 }
@@ -98,9 +115,19 @@ studiorec_install_engine() {
   "$python" -m pip install --upgrade pip
   "$python" -m pip install 'pillow>=9.1' python-bidi arabic-reshaper noisereduce scipy soundfile
   "$python" -m pip install pedalboard || echo "Spotify Pedalboard unavailable on this platform. StudioRec will use FFmpeg studio mastering."
+  # DeepFilterNet is optional and often has no wheel for the platform. The engine only uses it when
+  # a `deepFilter` binary is on PATH, so link it into ~/.studiorec/bin (on StudioRec's PATH).
+  denoiser="noisereduce"
   if [[ "${2:-}" == deepfilter ]]; then
-    "$python" -m pip install deepfilternet || echo "DeepFilterNet unavailable. StudioRec will use FFmpeg denoising."
+    "$python" -m pip install deepfilternet || echo "DeepFilterNet unavailable. StudioRec will use noisereduce + FFmpeg denoising."
+    if [[ -x "$STUDIOREC_ROOT/venv/bin/deepFilter" ]]; then
+      ln -sfn "$STUDIOREC_ROOT/venv/bin/deepFilter" "$STUDIOREC_ROOT/bin/deepFilter"
+      denoiser="DeepFilterNet + noisereduce"
+    else
+      rm -f "$STUDIOREC_ROOT/bin/deepFilter"
+    fi
   fi
+  echo "Noise reduction engine: $denoiser"
   studiorec_model ggml-ivrit-turbo.bin https://huggingface.co/ivrit-ai/whisper-large-v3-turbo-ggml/resolve/main/ggml-model.bin
   studiorec_model ggml-large-v3-turbo.bin https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo.bin
   for source in studiorec_engine.py overlay_renderer.py audio_mastering.py studio_web.py; do
@@ -121,7 +148,7 @@ LAUNCH
 }
 
 studiorec_install() {
-  local platform repo_dir="" candidate clone="$STUDIOREC_ROOT/repo"
+  local platform repo_dir="" clone="$STUDIOREC_ROOT/repo"
   case "$(uname -s)" in
     Darwin) platform=macos ;;
     Linux) platform=linux ;;

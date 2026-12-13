@@ -103,22 +103,26 @@ struct RecordingHUD: View {
             if let flash = recorder.flash {
                 Text(flash)
                     .font(.caption.weight(.semibold))
-                    .foregroundStyle(.yellow)
+                    .foregroundStyle(Theme.warning)
             }
         }
         .padding(.horizontal, 12)
         .padding(.vertical, isCompact ? 9 : 11)
         .background(
-            Color(red: 0.05, green: 0.055, blue: 0.075).opacity(clampedOpacity),
-            in: RoundedRectangle(cornerRadius: 18)
+            Color(red: 0.067, green: 0.067, blue: 0.067).opacity(clampedOpacity),
+            in: RoundedRectangle(cornerRadius: Theme.Radius.lg + 2, style: .continuous)
         )
         .overlay {
-            RoundedRectangle(cornerRadius: 18)
-                .strokeBorder(.white.opacity(0.16), lineWidth: 1)
+            RoundedRectangle(cornerRadius: Theme.Radius.lg + 2, style: .continuous)
+                .strokeBorder(.white.opacity(0.12), lineWidth: 0.5)
         }
+        .shadow(color: .black.opacity(0.35), radius: 10, y: 3)
+        .animation(Theme.Motion.snappy, value: isCompact)
+        .animation(Theme.Motion.snappy, value: showNotes)
+        .animation(Theme.Motion.snappy, value: showBackground)
         .foregroundStyle(.white)
         .environment(\.colorScheme, .dark)
-        .environment(\.layoutDirection, isEn ? .leftToRight : .rightToLeft)
+        .uiLanguage()
     }
 
     // MARK: - Top Reassurance & Appearance Strip
@@ -149,7 +153,7 @@ struct RecordingHUD: View {
             .help(t("שקיפות הפאנל (70%–98%) כדי לראות מצגת מאחוריו", "Panel opacity (70%–98%) to see slides behind it"))
 
             Button {
-                withAnimation(.easeInOut(duration: 0.16)) {
+                withAnimation(Theme.Motion.snappy) {
                     isCompact = true
                 }
             } label: {
@@ -157,14 +161,9 @@ struct RecordingHUD: View {
                     Image(systemName: "rectangle.compress.vertical")
                         .font(.system(size: 10, weight: .semibold))
                     Text(t("מצב קומפקטי", "Compact"))
-                        .font(.system(size: 10, weight: .semibold))
                 }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 3.5)
-                .background(.white.opacity(0.08), in: Capsule())
-                .foregroundStyle(.white.opacity(0.85))
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.sr(.secondary, size: .small))
             .help(t("כווץ לפס קומפקטי מינימלי", "Collapse to compact recording bar"))
         }
     }
@@ -173,7 +172,7 @@ struct RecordingHUD: View {
         HStack(spacing: 5) {
             Image(systemName: "eye.slash.fill")
                 .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(.mint)
+                .foregroundStyle(Theme.success)
             Text(compact
                  ? t("לא מוקלט", "Not recorded")
                  : t("גלוי רק לך · לא מוקלט", "Only you see this · Not recorded"))
@@ -183,11 +182,11 @@ struct RecordingHUD: View {
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 3.5)
-        .background(Color.mint.opacity(0.14), in: Capsule())
+        .background(Theme.success.opacity(0.12), in: Capsule())
         .overlay(
-            Capsule().strokeBorder(Color.mint.opacity(0.32), lineWidth: 0.8)
+            Capsule().strokeBorder(Theme.success.opacity(0.28), lineWidth: 0.5)
         )
-        .help(t("חלון זה מוחרג ברמת מערכת ההפעלה (sharingType = .none) ואינו מופיע בהקלטה",
+        .help(t("חלון זה מוחרג ברמת מערכת ההפעלה (\(L.ltr("sharingType = .none"))) ואינו מופיע בהקלטה",
                 "Excluded at OS & ScreenCaptureKit level (sharingType = .none) — never recorded"))
     }
 
@@ -197,12 +196,13 @@ struct RecordingHUD: View {
         HStack(spacing: 9) {
             recordingBadge
             Text(timeString(recorder.elapsed))
-                .font(.title3.monospacedDigit().weight(.semibold))
+                .font(Theme.Typo.timer(19))
+                .foregroundStyle(recorder.isPaused ? Theme.warning : .white)
             VStack(alignment: .leading, spacing: 3) {
                 LevelMeter(level: mic.level).frame(width: 86, height: 6)
                 Text(micLabel)
                     .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(recorder.isCapturingMicAudio ? Color.mint : Color.secondary)
+                    .foregroundStyle(recorder.isCapturingMicAudio ? Theme.success : Color.secondary)
                     .fixedSize()
             }
             Spacer(minLength: 4)
@@ -214,7 +214,7 @@ struct RecordingHUD: View {
             hudButton("scissors", t("מחק את המשפט האחרון", "Cut the last sentence")) { recorder.addMarker("cut_prev") }
             hudButton("bookmark.fill", t("סימנייה", "Bookmark")) { recorder.addMarker("mark") }
             hudButton("list.bullet.rectangle", t("נקודות דיבור והערות", "Quick talking points"), selected: showNotes) {
-                withAnimation(.easeInOut(duration: 0.16)) {
+                withAnimation(Theme.Motion.snappy) {
                     showNotes.toggle()
                 }
             }
@@ -227,12 +227,12 @@ struct RecordingHUD: View {
                 }
             }
             hudButton("person.crop.rectangle", t("רקע חי", "Live background"), selected: showBackground) {
-                withAnimation(.easeInOut(duration: 0.16)) {
+                withAnimation(Theme.Motion.snappy) {
                     showBackground.toggle()
                 }
             }
             sceneMenu
-            hudButton("stop.fill", t("עצור הקלטה", "Stop recording"), tint: .red) { Task { await recorder.stop() } }
+            hudButton("stop.fill", t("עצור הקלטה", "Stop recording"), tint: Theme.record) { Task { await recorder.stop() } }
         }
     }
 
@@ -240,7 +240,8 @@ struct RecordingHUD: View {
         HStack(spacing: 9) {
             recordingBadge
             Text(timeString(recorder.elapsed))
-                .font(.headline.monospacedDigit().weight(.semibold))
+                .font(Theme.Typo.timer(16))
+                .foregroundStyle(recorder.isPaused ? Theme.warning : .white)
             LevelMeter(level: mic.level)
                 .frame(width: 54, height: 5)
             invisibleBadge(compact: true)
@@ -255,17 +256,17 @@ struct RecordingHUD: View {
             hudButton("scissors", t("מחק את המשפט האחרון", "Cut the last sentence")) { recorder.addMarker("cut_prev") }
             hudButton("bookmark.fill", t("סימנייה", "Bookmark")) { recorder.addMarker("mark") }
             hudButton("list.bullet.rectangle", t("נקודות דיבור", "Quick talking points"), selected: showNotes) {
-                withAnimation(.easeInOut(duration: 0.16)) {
+                withAnimation(Theme.Motion.snappy) {
                     isCompact = false
                     showNotes = true
                 }
             }
             hudButton("rectangle.expand.vertical", t("הרחב פאנל אולפן", "Expand full studio HUD")) {
-                withAnimation(.easeInOut(duration: 0.16)) {
+                withAnimation(Theme.Motion.snappy) {
                     isCompact = false
                 }
             }
-            hudButton("stop.fill", t("עצור הקלטה", "Stop recording"), tint: .red) { Task { await recorder.stop() } }
+            hudButton("stop.fill", t("עצור הקלטה", "Stop recording"), tint: Theme.record) { Task { await recorder.stop() } }
         }
     }
 
@@ -283,7 +284,7 @@ struct RecordingHUD: View {
                 Button {
                     appendBulletPoint()
                 } label: {
-                    Label(t("הוסף נקודה", "+ Bullet"), systemImage: "plus")
+                    Label(t("הוסף נקודה", "Add bullet"), systemImage: "plus")
                         .font(.system(size: 10.5, weight: .semibold))
                         .padding(.horizontal, 8)
                         .padding(.vertical, 3.5)
@@ -306,7 +307,7 @@ struct RecordingHUD: View {
                 }
 
                 Button {
-                    withAnimation(.easeInOut(duration: 0.16)) {
+                    withAnimation(Theme.Motion.snappy) {
                         showNotes = false
                     }
                 } label: {
@@ -337,10 +338,10 @@ struct RecordingHUD: View {
                     .padding(.vertical, 4)
                     .frame(height: 92)
             }
-            .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
+            .background(.white.opacity(0.04), in: RoundedRectangle(cornerRadius: Theme.Radius.sm + 2, style: .continuous))
             .overlay(
-                RoundedRectangle(cornerRadius: 10)
-                    .strokeBorder(.white.opacity(0.10), lineWidth: 1)
+                RoundedRectangle(cornerRadius: Theme.Radius.sm + 2, style: .continuous)
+                    .strokeBorder(.white.opacity(0.10), lineWidth: 0.5)
             )
         }
         .padding(.top, 2)
@@ -365,7 +366,7 @@ struct RecordingHUD: View {
             TimelineView(.animation(minimumInterval: 1.0 / 24, paused: recorder.isPaused || recorder.transitioning)) { context in
                 let pulse = 0.7 + 0.3 * cos(context.date.timeIntervalSinceReferenceDate * 4)
                 Circle()
-                    .fill(recorder.isPaused ? Color.orange : .red)
+                    .fill(recorder.isPaused ? Theme.warning : Theme.record)
                     .opacity(recorder.isPaused ? 1 : pulse)
                     .frame(width: 9, height: 9)
             }
@@ -409,8 +410,7 @@ struct RecordingHUD: View {
                             .font(.system(size: 11, weight: .medium))
                             .padding(.horizontal, 8)
                             .padding(.vertical, 6)
-                            .background(.white.opacity(mode == recorder.liveBackground.mode ? 0.25 : 0.09),
-                                        in: Capsule())
+                            .srChip(isOn: mode == recorder.liveBackground.mode)
                     }
                     .buttonStyle(.plain)
                 }
@@ -500,18 +500,19 @@ struct RecordingHUD: View {
 
     private func hudButton(_ icon: String, _ help: String, tint: Color = .white, selected: Bool = false,
                            _ action: @escaping () -> Void) -> some View {
-        Button(action: action) { buttonImage(icon, tint: tint, selected: selected) }
-            .buttonStyle(.plain)
+        Button(action: action) { Image(systemName: icon) }
+            .buttonStyle(.srIcon(size: 28, selected: selected, tint: tint == .white ? nil : tint, circle: false))
             .help(help)
             .accessibilityLabel(help)
     }
 
     private func buttonImage(_ icon: String, tint: Color, selected: Bool) -> some View {
         Image(systemName: icon)
-            .font(.system(size: 13, weight: .semibold))
-            .frame(width: 29, height: 29)
-            .background(.white.opacity(selected ? 0.25 : 0.12), in: Circle())
-            .foregroundStyle(tint)
+            .font(.system(size: 12.5, weight: .semibold))
+            .frame(width: 28, height: 28)
+            .background(.white.opacity(selected ? 0.16 : 0.05), in: RoundedRectangle(cornerRadius: Theme.Radius.sm, style: .continuous))
+            .overlay { RoundedRectangle(cornerRadius: Theme.Radius.sm, style: .continuous).strokeBorder(.white.opacity(0.08), lineWidth: 0.5) }
+            .foregroundStyle(tint == .white ? Color.white.opacity(0.85) : tint)
     }
 }
 
@@ -548,8 +549,8 @@ struct LevelMeter: View {
         GeometryReader { geometry in
             let fillWidth = geometry.size.width * CGFloat(min(1, max(0, level)))
             ZStack(alignment: .leading) {
-                Capsule().fill(.white.opacity(0.15))
-                LinearGradient(colors: [.green, .green, .yellow, .red], startPoint: .leading, endPoint: .trailing)
+                Capsule().fill(Theme.surfacePressed)
+                LinearGradient(colors: [Theme.success, Theme.success, Theme.warning, Theme.danger], startPoint: .leading, endPoint: .trailing)
                     .mask(alignment: .leading) { Rectangle().frame(width: fillWidth) }
                     .clipShape(Capsule())
             }

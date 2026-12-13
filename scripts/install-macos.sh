@@ -84,17 +84,47 @@ fi
 studiorec_install_engine "$python" deepfilter
 studiorec_web_launcher studiorec-web
 
+permissions_guide() {
+  cat <<'GUIDE'
+
+=== Grant permissions once ===
+ 1. Open StudioRec and press Record. Click Allow for Camera and Microphone, and for Screen Recording
+    turn StudioRec on in System Settings > Privacy & Security > Screen & System Audio Recording, then reopen the app.
+ 2. That is the only time: the app signature is pinned to com.yoni.studiorec, so rebuilds and re-installs keep the grants.
+ 3. If macOS says the app "cannot be opened" (an app downloaded instead of built here), right-click StudioRec > Open,
+    or run: xattr -dr com.apple.quarantine /Applications/StudioRec.app
+GUIDE
+}
+
+designated_requirement() {
+  codesign -d -r- "$1" 2>&1 | grep '^designated' || true
+}
+
 if "$web_only"; then
   echo "Launching StudioRec Web. Run ~/.local/bin/studiorec-web to open it again."
+  echo "The browser asks for Screen, Camera and Microphone access the first time you record. Allow each once."
   "$HOME/.local/bin/studiorec-web"
 else
   "$repo/scripts/build_app.sh"
   destination=/Applications/StudioRec.app
+  new_req="$(designated_requirement "$repo/build/StudioRec.app")"
+  old_req=""
+  if [[ -d "$destination" ]]; then old_req="$(designated_requirement "$destination")"; fi
+  # ditto replaces the bundle contents in place, keeping the code signature intact.
   if [[ -w /Applications && ( ! -e "$destination" || -w "$destination" ) ]]; then
     ditto "$repo/build/StudioRec.app" "$destination"
   else
     studiorec_root_command ditto "$repo/build/StudioRec.app" "$destination"
   fi
-  codesign --verify --strict "$destination"
+  xattr -dr com.apple.quarantine "$destination" 2>/dev/null || true
+  codesign --verify --strict --deep "$destination"
+  if [[ -z "$old_req" ]]; then
+    echo "Installed StudioRec.app (first install)."
+  elif [[ "$old_req" == "$new_req" ]]; then
+    echo "Code identity unchanged ($new_req): your existing macOS permissions still apply."
+  else
+    echo "Code identity changed: macOS will ask for permissions once more."
+  fi
+  permissions_guide
   open "$destination"
 fi

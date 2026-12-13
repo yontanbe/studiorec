@@ -23,6 +23,7 @@ final class CameraBubble {
         let bounds = CGRect(origin: .zero, size: bubbleSize)
         let panel = NSPanel(contentRect: bounds, styleMask: [.borderless, .nonactivatingPanel],
                             backing: .buffered, defer: false)
+        panel.isReleasedWhenClosed = false
         panel.isFloatingPanel = true
         panel.level = .floating
         panel.backgroundColor = .clear

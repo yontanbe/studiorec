@@ -28,6 +28,12 @@ func premiereTimecode(_ t: Double) -> String {
     return String(format: "%02d:%02d", mins, secs)
 }
 
+/// "3.5s" in English, "3.5 שנ׳" in Hebrew (number isolated so it never reorders inside an RTL sentence).
+func secondsLabel(_ v: Double, decimals: Int = 1) -> String {
+    let n = String(format: "%.\(decimals)f", v)
+    return L.isEnglish ? "\(n)s" : "\(L.ltr(n)) שנ׳"
+}
+
 func cutSourceDisplayName(_ source: String?) -> String {
     switch source {
     case nil: return tr("ידני", "Manual")
@@ -42,7 +48,7 @@ func cutSourceDisplayName(_ source: String?) -> String {
 
 // MARK: - AI Magic Studio (Premiere Pro-Style NLE Window)
 
-private enum MagicInspectorTab: String, CaseIterable, Identifiable {
+enum MagicInspectorTab: String, CaseIterable, Identifiable {
     case cuts
     case clips
     case chaptersAndAnimations
@@ -58,25 +64,36 @@ private enum MagicInspectorTab: String, CaseIterable, Identifiable {
     }
 }
 
+/// Magic Studio view state that must survive the language-switch rebuild of the editor
+/// (owned by `EditorSessionState`, so the sheet reopens exactly where the user left it).
+@MainActor
+final class MagicStudioUIState: ObservableObject {
+    @Published var inspectorTab: MagicInspectorTab = .cuts
+    @Published var timelineZoom: Double = 1.0
+    @Published var selectedClipID: String? = nil
+    @Published var previewClipInVerticalMode = false
+    @Published var expandedAnimationID: String? = nil
+    @Published var newChapterTitle = ""
+}
+
 struct AIMagicStudioView: View {
     @ObservedObject var preview: PreviewModel
     @Binding var edit: EditState
     @Binding var segments: [Segment]
     let session: RecSession
+    @ObservedObject var ui: MagicStudioUIState
 
     @EnvironmentObject var engine: EngineRunner
     @EnvironmentObject var aiAuth: AIAuthManager
     @Environment(\.dismiss) private var dismiss
 
-    @State private var inspectorTab: MagicInspectorTab = .cuts
-    @State private var timelineZoom: Double = 1.0
-    @State private var selectedClipID: String? = nil
-    @State private var previewClipInVerticalMode = false
     @State private var showAIAuth = false
     @State private var showEngineLog = false
-    @State private var expandedAnimationID: String? = nil
-    @State private var newChapterTitle = ""
     @State private var waveformPeaks: [CGFloat] = []
+    // Observes the UI language directly so the sheet re-lays itself out (pane order, direction)
+    // even if the host view is not rebuilt.
+    @AppStorage(L.key) private var uiLang = "he"
+    private var layoutDirection: LayoutDirection { L.direction(for: uiLang) }
 
     private var hasCam: Bool { session.has("camera.mov") }
     private var hasScreen: Bool { session.has("screen.mov") }
@@ -91,11 +108,11 @@ struct AIMagicStudioView: View {
     }
 
     private var selectedClip: SocialClip? {
-        edit.clips.first { $0.id == selectedClipID }
+        edit.clips.first { $0.id == ui.selectedClipID }
     }
 
     private var monitorClipContext: SocialClip? {
-        if let selected = selectedClip, previewClipInVerticalMode {
+        if let selected = selectedClip, ui.previewClipInVerticalMode {
             return selected
         }
         return activeClipAtPlayhead
@@ -109,55 +126,73 @@ struct AIMagicStudioView: View {
                 engineLogDrawer
             }
 
+            // HSplitView does not reliably mirror with the layout direction: pane order is explicit.
+            // LTR = [stage | inspector], RTL = [inspector | stage]; each pane gets the UI direction back.
             HSplitView {
-                // Left / Center Main Stage + Transport + NLE Multi-Track Timeline
-                VStack(spacing: 10) {
-                    monitorStage
-                    transportBar
-                    if segments.isEmpty {
-                        missingTranscriptBanner
-                    }
-                    if let summary = edit.aiSummary?.trimmingCharacters(in: .whitespacesAndNewlines), !summary.isEmpty {
-                        aiSummaryBanner(summary)
-                    }
-                    PremiereTimelineView(
-                        duration: preview.duration,
-                        time: preview.time,
-                        edit: edit,
-                        segments: segments,
-                        hasCleanAudio: hasCleanAudio,
-                        useStudioAudio: preview.useStudioAudio,
-                        waveformPeaks: waveformPeaks,
-                        zoom: $timelineZoom,
-                        selectedClipID: $selectedClipID,
-                        onSeek: { preview.seek($0) },
-                        onSelectClip: { clip in
-                            selectedClipID = clip.id
-                            preview.seek(clip.start)
-                        }
-                    )
+                if layoutDirection == .rightToLeft {
+                    inspectorPane.environment(\.layoutDirection, layoutDirection)
+                    stagePane.environment(\.layoutDirection, layoutDirection)
+                } else {
+                    stagePane.environment(\.layoutDirection, layoutDirection)
+                    inspectorPane.environment(\.layoutDirection, layoutDirection)
                 }
-                .padding(12)
-                .frame(minWidth: 700, maxWidth: .infinity, maxHeight: .infinity)
-                .background(Color(red: 0.055, green: 0.063, blue: 0.090))
-
-                // Right Premiere Inspector Panel
-                rightInspectorPanel
-                    .frame(minWidth: 380, idealWidth: 420, maxWidth: 480)
-                    .background(Color(red: 0.075, green: 0.084, blue: 0.118))
             }
+            .environment(\.layoutDirection, .leftToRight)
         }
-        .frame(minWidth: 1180, idealWidth: 1380, minHeight: 740, idealHeight: 860)
-        .background(Color(red: 0.045, green: 0.052, blue: 0.075))
-        .environment(\.layoutDirection, L.isEnglish ? .leftToRight : .rightToLeft)
+        .frame(minWidth: 1060, idealWidth: 1380, minHeight: 660, idealHeight: 860)
+        .background(Theme.canvas)
+        .tint(Theme.accent)
+        .uiLanguage()
         .preferredColorScheme(.dark)
         .sheet(isPresented: $showAIAuth) {
             AIAuthSheet()
                 .environmentObject(aiAuth)
+                .environment(\.layoutDirection, layoutDirection)
         }
         .task(id: "\(session.id)-\(hasCleanAudio)-\(preview.useStudioAudio)") {
             await loadWaveform()
         }
+    }
+
+    // Left / Center Main Stage + Transport + NLE Multi-Track Timeline
+    private var stagePane: some View {
+        VStack(spacing: Theme.Space.sm + 2) {
+            monitorStage
+            transportBar
+            if segments.isEmpty {
+                missingTranscriptBanner
+            }
+            if let summary = edit.aiSummary?.trimmingCharacters(in: .whitespacesAndNewlines), !summary.isEmpty {
+                aiSummaryBanner(summary)
+            }
+            PremiereTimelineView(
+                duration: preview.duration,
+                time: preview.time,
+                edit: edit,
+                segments: segments,
+                hasCleanAudio: hasCleanAudio,
+                useStudioAudio: preview.useStudioAudio,
+                waveformPeaks: waveformPeaks,
+                zoom: $ui.timelineZoom,
+                selectedClipID: $ui.selectedClipID,
+                onSeek: { preview.seek($0) },
+                onSelectClip: { clip in
+                    ui.selectedClipID = clip.id
+                    preview.seek(clip.start)
+                }
+            )
+        }
+        .padding(12)
+        .frame(minWidth: 620, maxWidth: .infinity, maxHeight: .infinity)
+        .background(Theme.canvas)
+    }
+
+    // Premiere Inspector Panel (trailing side of the UI direction)
+    private var inspectorPane: some View {
+        rightInspectorPanel
+            .frame(minWidth: 380, idealWidth: 420, maxWidth: 480)
+            .background(Theme.canvasDeep)
+            .overlay(alignment: .leading) { SRDivider(vertical: true) }
     }
 
     // MARK: - Top Studio Toolbar
@@ -167,29 +202,26 @@ struct AIMagicStudioView: View {
             // Studio Badge + Title
             HStack(spacing: 9) {
                 ZStack {
-                    RoundedRectangle(cornerRadius: 9)
-                        .fill(
-                            LinearGradient(
-                                colors: [Color(red: 0.50, green: 0.22, blue: 0.96), Color(red: 0.94, green: 0.28, blue: 0.56)],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            )
-                        )
-                        .frame(width: 32, height: 32)
+                    RoundedRectangle(cornerRadius: Theme.Radius.sm, style: .continuous)
+                        .fill(Theme.accent)
+                        .frame(width: 28, height: 28)
                     Image(systemName: "sparkles")
-                        .font(.system(size: 15, weight: .bold))
+                        .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(.white)
                 }
 
                 VStack(alignment: .leading, spacing: 1) {
                     Text(tr("✨ אולפן קסם AI", "✨ AI Magic Studio"))
-                        .font(.headline.weight(.bold))
+                        .font(Theme.Typo.heading)
+                        .foregroundStyle(Theme.textPrimary)
                         .lineLimit(1)
                     Text(session.title)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
+                        .font(Theme.Typo.caption)
+                        .foregroundStyle(Theme.textSecondary)
                         .lineLimit(1)
+                        .truncationMode(.middle)
                 }
+                .frame(minWidth: 60, alignment: .leading)
             }
 
             // Live Status / Progress Pill
@@ -198,7 +230,8 @@ struct AIMagicStudioView: View {
                     ProgressView()
                         .controlSize(.small)
                     Text(engine.step)
-                        .font(.caption.weight(.semibold))
+                        .font(Theme.Typo.subheading)
+                        .foregroundStyle(Theme.textPrimary)
                         .lineLimit(1)
                     Button {
                         engine.cancel()
@@ -206,14 +239,13 @@ struct AIMagicStudioView: View {
                         Label(tr("עצור", "Stop"), systemImage: "stop.fill")
                             .font(.caption2.weight(.bold))
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.red)
+                    .buttonStyle(.sr(.destructive, size: .small))
                     .controlSize(.mini)
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 5)
-                .background(Color.orange.opacity(0.16), in: Capsule())
-                .overlay(Capsule().stroke(Color.orange.opacity(0.45), lineWidth: 1))
+                .background(Theme.accentSoft, in: Capsule())
+                .overlay(Capsule().strokeBorder(Theme.accent.opacity(0.4), lineWidth: 0.5))
             }
 
             Spacer(minLength: 8)
@@ -247,18 +279,12 @@ struct AIMagicStudioView: View {
                     Text(tr("✨ נתח הכל (במאי AI)", "✨ Run AI Director"))
                         .font(.callout.weight(.bold))
                         .lineLimit(1)
+                        .minimumScaleFactor(0.85)
                 }
                 .foregroundStyle(.white)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 6)
-                .background(
-                    LinearGradient(
-                        colors: [Color(red: 0.45, green: 0.24, blue: 0.95), Color(red: 0.85, green: 0.28, blue: 0.62)],
-                        startPoint: .leading,
-                        endPoint: .trailing
-                    ),
-                    in: RoundedRectangle(cornerRadius: 8)
-                )
+                .background(Theme.accent, in: RoundedRectangle(cornerRadius: Theme.Radius.sm, style: .continuous))
             } primaryAction: {
                 runEngine("ai_director", useEdit: true, provider: activeProvider)
             }
@@ -274,8 +300,7 @@ struct AIMagicStudioView: View {
                     .font(.callout.weight(.semibold))
                     .lineLimit(1)
             }
-            .buttonStyle(.bordered)
-            .tint(.yellow)
+            .buttonStyle(.sr(.secondary, size: .small))
             .disabled(engine.running)
 
             // Primary Action 3: Export Master + 6 Clips
@@ -302,11 +327,13 @@ struct AIMagicStudioView: View {
                     Text(tr("ייצא מאסטר + 6 קליפים", "Export Master + Clips"))
                         .font(.callout.weight(.semibold))
                         .lineLimit(1)
+                        .minimumScaleFactor(0.85)
                 }
-                .foregroundStyle(.white)
+                .foregroundStyle(Theme.textPrimary)
                 .padding(.horizontal, 11)
                 .padding(.vertical, 6)
-                .background(Color(red: 0.12, green: 0.62, blue: 0.42), in: RoundedRectangle(cornerRadius: 8))
+                .background(Theme.surfaceRaised, in: RoundedRectangle(cornerRadius: Theme.Radius.sm, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: Theme.Radius.sm, style: .continuous).strokeBorder(Theme.hairlineStrong, lineWidth: 0.5))
             } primaryAction: {
                 runEngine("director_all", useEdit: true, provider: activeProvider)
             }
@@ -320,30 +347,29 @@ struct AIMagicStudioView: View {
                 } label: {
                     Image(systemName: "terminal")
                         .font(.callout)
-                        .foregroundStyle(engine.lastOK ? Color.secondary : Color.red)
+                        .foregroundStyle(engine.lastOK ? Color.secondary : Theme.danger)
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(.sr(.secondary, size: .small))
                 .help(tr("הצג לוג מנוע", "Toggle engine log"))
+                .accessibilityLabel(tr("הצג לוג מנוע", "Toggle engine log"))
             }
 
             Button(tr("סגור", "Done")) {
                 dismiss()
             }
-            .buttonStyle(.bordered)
+            .buttonStyle(.sr(.secondary, size: .small))
             .keyboardShortcut(.cancelAction)
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .background(Color(red: 0.082, green: 0.092, blue: 0.130))
-        .overlay(alignment: .bottom) {
-            Rectangle().fill(.white.opacity(0.08)).frame(height: 1)
-        }
+        .padding(.horizontal, Theme.Space.lg)
+        .frame(height: 52)
+        .background(Theme.canvas)
+        .overlay(alignment: .bottom) { SRDivider() }
     }
 
     private var providerControls: some View {
         let p = activeProvider
         let st = aiAuth.status(for: p)
-        let dotColor: Color = st.authenticated ? .green : (st.installed ? .orange : .gray)
+        let dotColor: Color = st.authenticated ? Theme.success : (st.installed ? Theme.warning : Theme.textTertiary)
 
         return HStack(spacing: 6) {
             Menu {
@@ -367,15 +393,14 @@ struct AIMagicStudioView: View {
                 }
             } label: {
                 HStack(spacing: 6) {
-                    Circle().fill(dotColor).frame(width: 8, height: 8)
+                    Circle().fill(dotColor).frame(width: 7, height: 7)
                     Image(systemName: p.icon).font(.caption)
                     Text(p.displayName).font(.caption.weight(.semibold)).lineLimit(1)
-                    Image(systemName: "chevron.down").font(.system(size: 9)).foregroundStyle(.secondary)
+                    Image(systemName: "chevron.down").font(.system(size: 9)).foregroundStyle(Theme.textSecondary)
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 6)
-                .background(.white.opacity(0.08), in: Capsule())
-                .overlay(Capsule().stroke(.white.opacity(0.14), lineWidth: 1))
+                .srChip(isOn: false)
             }
             .menuStyle(.borderlessButton)
             .fixedSize()
@@ -383,17 +408,11 @@ struct AIMagicStudioView: View {
             Button {
                 showAIAuth = true
             } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: "person.badge.key.fill")
-                        .font(.caption2)
-                    Text(tr("חשבונות AI", "AI Accounts"))
-                        .font(.caption2.weight(.semibold))
-                        .lineLimit(1)
-                }
+                Image(systemName: "person.badge.key.fill")
             }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-            .help(tr("\(aiAuth.connectedCount)/4 חשבונות AI מחוברים", "\(aiAuth.connectedCount)/4 AI accounts connected"))
+            .buttonStyle(.srIcon(size: 28, circle: false))
+            .help(tr("חשבונות AI (\(aiAuth.connectedCount)/4 מחוברים)", "AI Accounts (\(aiAuth.connectedCount)/4 connected)"))
+            .accessibilityLabel(tr("חשבונות AI", "AI Accounts"))
         }
     }
 
@@ -402,7 +421,7 @@ struct AIMagicStudioView: View {
             HStack {
                 Text(engine.lastOK ? tr("לוג מנוע AI", "Engine Log") : tr("שגיאה במנוע AI — בדוק פרטים", "Engine Error — See Log"))
                     .font(.caption.bold())
-                    .foregroundStyle(engine.lastOK ? Color.secondary : Color.red)
+                    .foregroundStyle(engine.lastOK ? Color.secondary : Theme.danger)
                 Spacer()
                 Button(tr("הסתר", "Hide")) { showEngineLog = false }
                     .buttonStyle(.borderless)
@@ -423,7 +442,7 @@ struct AIMagicStudioView: View {
         .padding(.vertical, 8)
         .background(Color.black.opacity(0.35))
         .overlay(alignment: .bottom) {
-            Rectangle().fill(.white.opacity(0.08)).frame(height: 1)
+            SRDivider()
         }
     }
 
@@ -431,7 +450,7 @@ struct AIMagicStudioView: View {
 
     private var monitorStage: some View {
         let clipBanner = monitorClipContext
-        let useVertical = previewClipInVerticalMode && clipBanner != nil
+        let useVertical = ui.previewClipInVerticalMode && clipBanner != nil
         let layoutOverride = useVertical ? (clipBanner?.layout ?? "split") : nil
         let aspectOverride: CGFloat? = useVertical ? (9.0 / 16.0) : nil
 
@@ -445,10 +464,10 @@ struct AIMagicStudioView: View {
                 layoutOverride: layoutOverride,
                 aspectOverride: aspectOverride
             )
-            .frame(maxWidth: .infinity, minHeight: 280, maxHeight: .infinity)
+            .frame(maxWidth: .infinity, minHeight: 220, maxHeight: .infinity)
             .padding(6)
-            .background(Color(red: 0.032, green: 0.036, blue: 0.052), in: RoundedRectangle(cornerRadius: 12))
-            .overlay(RoundedRectangle(cornerRadius: 12).stroke(.white.opacity(0.08), lineWidth: 1))
+            .background(Color.black, in: RoundedRectangle(cornerRadius: Theme.Radius.lg, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: Theme.Radius.lg, style: .continuous).strokeBorder(Theme.hairline, lineWidth: 0.5))
 
             if let clip = clipBanner {
                 clipHighlightBanner(clip, isVerticalPreview: useVertical)
@@ -460,7 +479,7 @@ struct AIMagicStudioView: View {
 
     private func clipHighlightBanner(_ clip: SocialClip, isVerticalPreview: Bool) -> some View {
         let isStory = clip.kind == "story"
-        let accent: Color = isStory ? .pink : .yellow
+        let accent: Color = isStory ? Theme.accent : Theme.warning
 
         return HStack(spacing: 10) {
             Text(isStory ? tr("STORY · 9:16", "STORY · 9:16") : tr("REEL / TIKTOK · 9:16", "REEL / TIKTOK · 9:16"))
@@ -493,8 +512,8 @@ struct AIMagicStudioView: View {
                 .background(accent.opacity(0.16), in: Capsule())
 
             Button {
-                selectedClipID = clip.id
-                previewClipInVerticalMode.toggle()
+                ui.selectedClipID = clip.id
+                ui.previewClipInVerticalMode.toggle()
             } label: {
                 Label(
                     isVerticalPreview ? tr("מסך מלא", "Master View") : tr("תצוגת 9:16", "9:16 View"),
@@ -502,77 +521,83 @@ struct AIMagicStudioView: View {
                 )
                 .font(.caption2.weight(.semibold))
             }
-            .buttonStyle(.borderedProminent)
-            .tint(accent)
+            .buttonStyle(.sr(.primary, size: .small))
             .controlSize(.mini)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 7)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 11))
-        .overlay(RoundedRectangle(cornerRadius: 11).stroke(accent.opacity(0.65), lineWidth: 1.2))
-        .shadow(color: .black.opacity(0.45), radius: 10, y: 3)
+        .background(Theme.surfaceRaised, in: RoundedRectangle(cornerRadius: Theme.Radius.md, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: Theme.Radius.md, style: .continuous).strokeBorder(accent.opacity(0.55), lineWidth: 1))
+        .shadow(color: .black.opacity(0.30), radius: 8, y: 2)
     }
 
     // MARK: - Transport Bar
 
     private var transportBar: some View {
         HStack(spacing: 10) {
-            Button {
-                preview.seek(preview.time - 5)
-            } label: {
-                Label("-5s", systemImage: "gobackward.5")
-                    .font(.caption.weight(.semibold))
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-
-            Button {
-                preview.toggle()
-            } label: {
-                Image(systemName: preview.playing ? "pause.circle.fill" : "play.circle.fill")
-                    .font(.system(size: 30))
-                    .foregroundStyle(.white)
-            }
-            .buttonStyle(.borderless)
-
-            Button {
-                preview.seek(preview.time + 5)
-            } label: {
-                Label("+5s", systemImage: "goforward.5")
-                    .font(.caption.weight(.semibold))
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-
-            Text("\(premiereTimecode(preview.time)) / \(premiereTimecode(preview.duration))")
-                .font(.system(size: 13, weight: .semibold, design: .monospaced))
-                .foregroundStyle(.yellow)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(.black.opacity(0.42), in: RoundedRectangle(cornerRadius: 7))
-                .environment(\.layoutDirection, .leftToRight)
-
-            if hasCleanAudio {
-                Picker("", selection: Binding(
-                    get: { preview.useStudioAudio },
-                    set: { next in
-                        Task { await reloadPreviewPreservingTime(useStudioAudio: next) }
-                    }
-                )) {
-                    Text(tr("אולפן A", "Studio A")).tag(true)
-                    Text(tr("מקור B", "Original B")).tag(false)
+            // Transport cluster (-5s / play / +5s / timecode / A-B): always LTR, like a tape deck.
+            HStack(spacing: 10) {
+                Button {
+                    preview.seek(preview.time - 5)
+                } label: {
+                    Label("-5s", systemImage: "gobackward.5")
+                        .font(.caption.weight(.semibold))
                 }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .frame(width: 155)
-                .help(tr("השוואת A/B בין סאונד אולפן מעובד למיקרופון מקורי", "A/B compare processed Studio audio vs Original mic"))
+                .buttonStyle(.sr(.secondary, size: .small))
+                .controlSize(.small)
+                .help(tr("אחורה 5 שניות", "Back 5 seconds"))
+                .accessibilityLabel(tr("אחורה 5 שניות", "Back 5 seconds"))
+
+                Button {
+                    preview.toggle()
+                } label: {
+                    Image(systemName: preview.playing ? "pause.fill" : "play.fill")
+                }
+                .buttonStyle(.srIcon(size: 34, selected: false, tint: Theme.textPrimary))
+                .help(preview.playing ? tr("השהה", "Pause") : tr("נגן", "Play"))
+                .accessibilityLabel(preview.playing ? tr("השהה", "Pause") : tr("נגן", "Play"))
+
+                Button {
+                    preview.seek(preview.time + 5)
+                } label: {
+                    Label("+5s", systemImage: "goforward.5")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.sr(.secondary, size: .small))
+                .controlSize(.small)
+                .help(tr("קדימה 5 שניות", "Forward 5 seconds"))
+                .accessibilityLabel(tr("קדימה 5 שניות", "Forward 5 seconds"))
+
+                Text("\(premiereTimecode(preview.time)) / \(premiereTimecode(preview.duration))")
+                    .font(.system(size: 13, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(Theme.textPrimary)
+                    .fixedSize()
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(Theme.well, in: RoundedRectangle(cornerRadius: Theme.Radius.xs + 1, style: .continuous))
+
+                if hasCleanAudio {
+                    SRSegmented(
+                        selection: Binding(
+                            get: { preview.useStudioAudio },
+                            set: { next in
+                                Task { await reloadPreviewPreservingTime(useStudioAudio: next) }
+                            }
+                        ),
+                        segments: [SRSegment(true, tr("אולפן A", "Studio A")), SRSegment(false, tr("מקור B", "Original B"))],
+                        compact: true
+                    )
+                    .frame(width: 140)
+                    .help(tr("השוואת A/B בין סאונד אולפן מעובד למיקרופון מקורי", "A/B compare processed Studio audio vs Original mic"))
+                }
             }
+            .ltrIsland()
 
-            Spacer()
+            Spacer(minLength: 8)
 
-            // Language Badge
+            // Clip (spoken) language: language names are shown in their own language on purpose.
             Menu {
-                Button("עברית (Hebrew)") { edit.lang = "he" }
+                Button("עברית") { edit.lang = "he" }
                 Button("English") { edit.lang = "en" }
             } label: {
                 HStack(spacing: 5) {
@@ -583,23 +608,23 @@ struct AIMagicStudioView: View {
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 5)
-                .background(.white.opacity(0.08), in: Capsule())
-                .overlay(Capsule().stroke(.white.opacity(0.14), lineWidth: 1))
+                .srChip(isOn: false)
             }
             .menuStyle(.borderlessButton)
             .fixedSize()
+            .help(tr("שפת הדיבור של ההקלטה (כתוביות ותמלול)", "Spoken language of the recording (captions & transcript)"))
+            .accessibilityLabel(tr("שפת הדיבור", "Spoken language"))
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
-        .background(Color(red: 0.086, green: 0.098, blue: 0.140), in: RoundedRectangle(cornerRadius: 10))
-        .overlay(RoundedRectangle(cornerRadius: 10).stroke(.white.opacity(0.07), lineWidth: 1))
+        .srSurface(radius: Theme.Radius.md, style: .flat)
     }
 
     private var missingTranscriptBanner: some View {
         HStack(spacing: 10) {
             Image(systemName: "text.bubble.fill")
                 .font(.caption)
-                .foregroundStyle(.orange)
+                .foregroundStyle(Theme.warning)
             Text(tr("אין עדיין תמלול — תמלל תחילה עבור במאי AI, או הפעל \"ייצא מאסטר + 6 קליפים\" שמריץ הכל אוטומטית.",
                     "No transcript yet — transcribe first for AI Director, or click \"Export Master + Clips\" to run the full pipeline."))
                 .font(.caption)
@@ -611,27 +636,26 @@ struct AIMagicStudioView: View {
                 Label(tr("תמלל עכשיו", "Transcribe Now"), systemImage: "waveform.and.mic")
                     .font(.caption2.weight(.bold))
             }
-            .buttonStyle(.borderedProminent)
-            .tint(.orange)
+            .buttonStyle(.sr(.primary, size: .small))
             .controlSize(.small)
             .disabled(engine.running)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
-        .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
-        .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.orange.opacity(0.32), lineWidth: 1))
+        .background(Theme.warning.opacity(0.10), in: RoundedRectangle(cornerRadius: Theme.Radius.md, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: Theme.Radius.md, style: .continuous).strokeBorder(Theme.warning.opacity(0.30), lineWidth: 0.5))
     }
 
     private func aiSummaryBanner(_ summary: String) -> some View {
         HStack(alignment: .top, spacing: 8) {
             Image(systemName: "sparkles")
                 .font(.caption)
-                .foregroundStyle(.purple)
+                .foregroundStyle(Theme.accent)
                 .padding(.top, 2)
             VStack(alignment: .leading, spacing: 2) {
                 Text(tr("סיכום במאי AI", "AI Director Summary"))
                     .font(.caption2.bold())
-                    .foregroundStyle(.purple)
+                    .foregroundStyle(Theme.accent)
                 Text(summary)
                     .font(.caption)
                     .foregroundStyle(.white.opacity(0.9))
@@ -642,27 +666,24 @@ struct AIMagicStudioView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
-        .background(Color.purple.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
-        .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.purple.opacity(0.28), lineWidth: 1))
+        .background(Theme.accentSoft, in: RoundedRectangle(cornerRadius: Theme.Radius.md, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: Theme.Radius.md, style: .continuous).strokeBorder(Theme.accent.opacity(0.28), lineWidth: 0.5))
     }
 
     // MARK: - Right Premiere Inspector Panel
 
     private var rightInspectorPanel: some View {
         VStack(spacing: 0) {
-            Picker("", selection: $inspectorTab) {
-                ForEach(MagicInspectorTab.allCases) { tab in
-                    Text(tab.label).tag(tab)
-                }
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .padding(12)
-            .background(Color(red: 0.095, green: 0.106, blue: 0.150))
+            SRSegmented(
+                selection: $ui.inspectorTab,
+                segments: MagicInspectorTab.allCases.map { SRSegment($0, $0.label) },
+                compact: true
+            )
+            .padding(Theme.Space.md)
 
-            Divider().opacity(0.25)
+            SRDivider()
 
-            switch inspectorTab {
+            switch ui.inspectorTab {
             case .cuts:
                 cutsInspectorTab
             case .clips:
@@ -687,15 +708,15 @@ struct AIMagicStudioView: View {
                         Text(tr("זמן שנחסך מחיתוכים מאושרים", "Time Saved by Accepted Cuts"))
                             .font(.caption2)
                             .foregroundStyle(.secondary)
-                        Text(premiereTimecode(savedSeconds) + " (\(Int(savedSeconds.rounded()))s)")
+                        Text(L.ltr(premiereTimecode(savedSeconds)) + " (" + secondsLabel(savedSeconds.rounded(), decimals: 0) + ")")
                             .font(.title3.bold().monospacedDigit())
-                            .foregroundStyle(.green)
+                            .foregroundStyle(Theme.success)
                     }
                     Spacer()
                     VStack(alignment: .trailing, spacing: 2) {
                         Text(tr("\(acceptedCuts.count) מאושרים", "\(acceptedCuts.count) accepted"))
                             .font(.caption.weight(.semibold))
-                            .foregroundStyle(.green)
+                            .foregroundStyle(Theme.success)
                         Text(tr("\(rejectedCount) מבוטלים", "\(rejectedCount) rejected"))
                             .font(.caption2)
                             .foregroundStyle(.secondary)
@@ -709,8 +730,7 @@ struct AIMagicStudioView: View {
                         Label(tr("אשר הכל", "Accept All"), systemImage: "checkmark.circle.fill")
                             .frame(maxWidth: .infinity)
                     }
-                    .buttonStyle(.bordered)
-                    .tint(.green)
+                    .buttonStyle(.sr(.secondary, size: .small))
                     .controlSize(.small)
                     .disabled(edit.cuts.isEmpty)
 
@@ -720,14 +740,13 @@ struct AIMagicStudioView: View {
                         Label(tr("בטל הכל", "Reject All"), systemImage: "xmark.circle")
                             .frame(maxWidth: .infinity)
                     }
-                    .buttonStyle(.bordered)
-                    .tint(.red)
+                    .buttonStyle(.sr(.destructive, size: .small))
                     .controlSize(.small)
                     .disabled(edit.cuts.isEmpty)
                 }
             }
             .padding(12)
-            .background(Color.white.opacity(0.03))
+            .background(Theme.well)
 
             Divider().opacity(0.2)
 
@@ -749,8 +768,7 @@ struct AIMagicStudioView: View {
                         } label: {
                             Label(tr("✨ נתח הכל (במאי AI)", "✨ Run AI Director"), systemImage: "sparkles")
                         }
-                        .buttonStyle(.borderedProminent)
-                        .tint(.purple)
+                        .buttonStyle(.sr(.primary, size: .small))
                         .disabled(engine.running)
                     }
                     .padding(24)
@@ -775,11 +793,11 @@ struct AIMagicStudioView: View {
         let dur = max(0, cut.end - cut.start)
         let badgeColor: Color = {
             switch cut.source {
-            case "ai-director": return .purple
-            case "claude", "claude-auto", "ai", "ai-auto": return .orange
-            case "voice": return .blue
-            case "marker": return .yellow
-            default: return .red
+            case "ai-director": return Theme.accent
+            case "claude", "claude-auto", "ai", "ai-auto": return Theme.warning
+            case "voice": return Theme.info
+            case "marker": return Theme.success
+            default: return Theme.danger
             }
         }()
 
@@ -795,11 +813,11 @@ struct AIMagicStudioView: View {
                                 .font(.caption.monospacedDigit().weight(.semibold))
                         }
                     }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(.sr(.secondary, size: .small))
                     .controlSize(.mini)
                     .environment(\.layoutDirection, .leftToRight)
 
-                    Text("\(String(format: "%.1fs", dur))")
+                    Text(secondsLabel(dur))
                         .font(.caption2.monospacedDigit())
                         .foregroundStyle(.secondary)
 
@@ -828,11 +846,11 @@ struct AIMagicStudioView: View {
                         .padding(.vertical, 4)
                         .foregroundStyle(cut.accepted ? Color.white : Color.secondary)
                         .background(
-                            cut.accepted ? Color.green.opacity(0.85) : Color.white.opacity(0.08),
+                            cut.accepted ? Theme.success.opacity(0.85) : Theme.surfaceHover,
                             in: Capsule()
                         )
                         .overlay(
-                            Capsule().stroke(cut.accepted ? Color.green : Color.red.opacity(0.45), lineWidth: 1)
+                            Capsule().stroke(cut.accepted ? Theme.success : Theme.danger.opacity(0.45), lineWidth: 0.5)
                         )
                     }
                     .buttonStyle(.plain)
@@ -854,11 +872,11 @@ struct AIMagicStudioView: View {
             .padding(10)
             .background(
                 RoundedRectangle(cornerRadius: 10)
-                    .fill(cut.accepted ? Color.white.opacity(0.055) : Color.white.opacity(0.02))
+                    .fill(cut.accepted ? Theme.well : Theme.well)
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 10)
-                    .stroke(cut.accepted ? badgeColor.opacity(0.35) : Color.white.opacity(0.06), lineWidth: 1)
+                    .stroke(cut.accepted ? badgeColor.opacity(0.35) : Theme.surfaceHover, lineWidth: 1)
             )
             .opacity(cut.accepted ? 1.0 : 0.72)
         )
@@ -883,8 +901,7 @@ struct AIMagicStudioView: View {
                     .font(.caption.weight(.bold))
                     .frame(maxWidth: .infinity)
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(Color(red: 0.14, green: 0.65, blue: 0.44))
+                .buttonStyle(.sr(.primary, size: .small))
                 .controlSize(.regular)
                 .disabled(engine.running || edit.clips.isEmpty)
 
@@ -895,7 +912,7 @@ struct AIMagicStudioView: View {
                         Label(tr("בחר 3+3 קליפים מחדש", "Pick 3+3 Clips"), systemImage: "film.stack")
                             .frame(maxWidth: .infinity)
                     }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(.sr(.secondary, size: .small))
                     .controlSize(.small)
                     .disabled(engine.running)
 
@@ -907,7 +924,7 @@ struct AIMagicStudioView: View {
                 }
             }
             .padding(12)
-            .background(Color.white.opacity(0.03))
+            .background(Theme.well)
 
             Divider().opacity(0.2)
 
@@ -916,7 +933,7 @@ struct AIMagicStudioView: View {
                     VStack(spacing: 12) {
                         Image(systemName: "rectangle.stack.badge.play")
                             .font(.largeTitle)
-                            .foregroundStyle(.yellow)
+                            .foregroundStyle(Theme.warning)
                         Text(tr("אין עדיין קליפים לרשתות ולסטורי", "No Social or Story Clips Yet"))
                             .font(.headline)
                         Text(tr("ה-AI יבחר 3 קליפים ויראליים לרשתות חברתיות (30–60 שנ׳) + 3 קליפים חדים לסטורי (10–25 שנ׳) בפורמט 9:16.",
@@ -929,8 +946,7 @@ struct AIMagicStudioView: View {
                         } label: {
                             Label(tr("🎬 בחר 3+3 קליפים", "🎬 Pick 3+3 Clips"), systemImage: "sparkles")
                         }
-                        .buttonStyle(.borderedProminent)
-                        .tint(.purple)
+                        .buttonStyle(.sr(.primary, size: .small))
                         .disabled(engine.running)
                     }
                     .padding(24)
@@ -943,7 +959,7 @@ struct AIMagicStudioView: View {
                             clipSectionHeader(
                                 title: tr("3 קליפים לרשתות חברתיות (Reels / TikTok / Shorts · 9:16)", "3 Social Clips (Reels / TikTok / Shorts · 9:16)"),
                                 count: socialClips.count,
-                                color: .yellow
+                                color: Theme.warning
                             )
                             ForEach(socialClips) { clip in
                                 if let binding = bindingForClip(clip.id) {
@@ -956,7 +972,7 @@ struct AIMagicStudioView: View {
                             clipSectionHeader(
                                 title: tr("3 קליפים קצרים לסטורי (Stories · 9:16)", "3 Short Story Clips (Stories · 9:16)"),
                                 count: storyClips.count,
-                                color: .pink
+                                color: Theme.accent
                             )
                             ForEach(storyClips) { clip in
                                 if let binding = bindingForClip(clip.id) {
@@ -969,7 +985,7 @@ struct AIMagicStudioView: View {
                             clipSectionHeader(
                                 title: tr("קליפים נוספים", "More Clips"),
                                 count: otherClips.count,
-                                color: .cyan
+                                color: Theme.info
                             )
                             ForEach(otherClips) { clip in
                                 if let binding = bindingForClip(clip.id) {
@@ -1003,8 +1019,8 @@ struct AIMagicStudioView: View {
     private func clipGalleryCard(_ binding: Binding<SocialClip>) -> some View {
         let clip = binding.wrappedValue
         let isStory = clip.kind == "story"
-        let accent: Color = isStory ? .pink : .yellow
-        let isSelected = selectedClipID == clip.id
+        let accent: Color = isStory ? Theme.accent : Theme.warning
+        let isSelected = ui.selectedClipID == clip.id
         let outputURL = session.resolvedClipURL(clip)
         let isRenderingThis = engine.running
             && engine.activeCommand == "render_clips"
@@ -1018,27 +1034,29 @@ struct AIMagicStudioView: View {
                     Text("\(clip.score)/100")
                         .font(.caption2.bold().monospacedDigit())
                 }
-                .foregroundStyle(clip.score >= 90 ? .green : accent)
+                .foregroundStyle(clip.score >= 90 ? Theme.success : accent)
                 .padding(.horizontal, 7)
                 .padding(.vertical, 3)
-                .background((clip.score >= 90 ? Color.green : accent).opacity(0.18), in: Capsule())
+                .background((clip.score >= 90 ? Theme.success : accent).opacity(0.18), in: Capsule())
 
-                Text("\(premiereTimecode(clip.start)) – \(premiereTimecode(clip.end)) · \(Int(round(clip.duration)))s")
+                Text("\(premiereTimecode(clip.start)) – \(premiereTimecode(clip.end)) · \(secondsLabel(clip.duration.rounded(), decimals: 0))")
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
                     .environment(\.layoutDirection, .leftToRight)
 
-                Spacer()
+                Spacer(minLength: 4)
 
                 Menu {
-                    Button("9:16 Split") { binding.wrappedValue.layout = "split" }
-                    Button("9:16 Podcast") { binding.wrappedValue.layout = "podcast" }
+                    Button(tr("9:16 מפוצל", "9:16 Split")) { binding.wrappedValue.layout = "split" }
+                    Button(tr("9:16 פודקאסט", "9:16 Podcast")) { binding.wrappedValue.layout = "podcast" }
                 } label: {
-                    Text(clip.layout == "podcast" ? "9:16 Podcast" : "9:16 Split")
+                    Text(clip.layout == "podcast" ? tr("9:16 פודקאסט", "9:16 Podcast") : tr("9:16 מפוצל", "9:16 Split"))
                         .font(.system(size: 10, weight: .semibold))
                         .padding(.horizontal, 7)
                         .padding(.vertical, 3)
-                        .background(.white.opacity(0.10), in: Capsule())
+                        .background(Theme.surfaceHover, in: Capsule())
                 }
                 .menuStyle(.borderlessButton)
                 .fixedSize()
@@ -1046,12 +1064,12 @@ struct AIMagicStudioView: View {
 
             // Editable Title
             TextField(tr("כותרת הקליפ...", "Clip title..."), text: binding.title)
-                .textFieldStyle(.roundedBorder)
+                .srField()
                 .font(.callout.weight(.semibold))
 
             // Editable Hook
             TextField(tr("הוק פתיחה (Hook)...", "Opening hook..."), text: binding.hook, axis: .vertical)
-                .textFieldStyle(.roundedBorder)
+                .srField()
                 .font(.caption)
                 .lineLimit(1...3)
 
@@ -1068,16 +1086,16 @@ struct AIMagicStudioView: View {
                 }
             }
 
-            // Action Buttons
+            // Action Buttons (two rows so Hebrew labels never clip at the inspector's minimum width)
             HStack(spacing: 6) {
                 Button {
-                    selectedClipID = clip.id
+                    ui.selectedClipID = clip.id
                     preview.seek(clip.start)
                 } label: {
                     Label(tr("תצוגה בציר", "Preview on Timeline"), systemImage: "scope")
                         .font(.caption2.weight(.semibold))
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(.sr(.secondary, size: .small))
                 .controlSize(.small)
 
                 Button {
@@ -1094,36 +1112,38 @@ struct AIMagicStudioView: View {
                             .font(.caption2.weight(.semibold))
                     }
                 }
-                .buttonStyle(.bordered)
-                .tint(accent)
+                .buttonStyle(.sr(.secondary, size: .small))
                 .controlSize(.small)
                 .disabled(engine.running)
 
-                Spacer()
+                Spacer(minLength: 0)
+            }
 
-                if let url = outputURL {
+            if let url = outputURL {
+                HStack(spacing: 6) {
                     Button {
                         NSWorkspace.shared.open(url)
                     } label: {
-                        Label(tr("▶ נגן MP4", "▶ Play"), systemImage: "play.fill")
+                        Label(tr("נגן MP4", "Play MP4"), systemImage: "play.fill")
                             .font(.caption2.weight(.bold))
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.green)
+                    .buttonStyle(.sr(.primary, size: .small))
                     .controlSize(.small)
 
-                    Button("Finder") {
+                    Button(tr("הצג בפיינדר", "Show in Finder")) {
                         NSWorkspace.shared.activateFileViewerSelecting([url])
                     }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(.sr(.secondary, size: .small))
                     .controlSize(.small)
+
+                    Spacer(minLength: 0)
                 }
             }
         }
         .padding(10)
         .background(
             RoundedRectangle(cornerRadius: 11)
-                .fill(isSelected ? accent.opacity(0.11) : Color.white.opacity(0.045))
+                .fill(isSelected ? accent.opacity(0.11) : Theme.well)
         )
         .overlay(
             RoundedRectangle(cornerRadius: 11)
@@ -1141,17 +1161,17 @@ struct AIMagicStudioView: View {
                     HStack {
                         Label(tr("פרקים (\(edit.chapters.count))", "Chapters (\(edit.chapters.count))"), systemImage: "bookmark.fill")
                             .font(.caption.bold())
-                            .foregroundStyle(.cyan)
+                            .foregroundStyle(Theme.info)
                         Spacer()
                     }
 
                     HStack(spacing: 6) {
-                        TextField(tr("הוסף פרק בזמן \(premiereTimecode(preview.time))...", "Add chapter at \(premiereTimecode(preview.time))..."), text: $newChapterTitle)
-                            .textFieldStyle(.roundedBorder)
+                        TextField(tr("הוסף פרק בזמן \(L.ltr(premiereTimecode(preview.time)))...", "Add chapter at \(premiereTimecode(preview.time))..."), text: $ui.newChapterTitle)
+                            .srField()
                             .font(.caption)
                             .onSubmit(addChapterAtPlayhead)
                         Button(tr("הוסף", "Add"), action: addChapterAtPlayhead)
-                            .buttonStyle(.bordered)
+                            .buttonStyle(.sr(.secondary, size: .small))
                             .controlSize(.small)
                     }
 
@@ -1167,7 +1187,7 @@ struct AIMagicStudioView: View {
                                     Button(premiereTimecode(chapter.start)) {
                                         preview.seek(chapter.start)
                                     }
-                                    .buttonStyle(.bordered)
+                                    .buttonStyle(.sr(.secondary, size: .small))
                                     .controlSize(.mini)
                                     .font(.caption2.monospacedDigit())
                                     .environment(\.layoutDirection, .leftToRight)
@@ -1185,26 +1205,28 @@ struct AIMagicStudioView: View {
                                     } label: {
                                         Image(systemName: "trash")
                                             .font(.caption2)
-                                            .foregroundStyle(.red.opacity(0.85))
+                                            .foregroundStyle(Theme.danger)
                                     }
                                     .buttonStyle(.plain)
+                                    .help(tr("מחק פרק", "Delete chapter"))
+                                    .accessibilityLabel(tr("מחק פרק", "Delete chapter"))
                                 }
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 6)
-                                .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
+                                .background(Theme.well, in: RoundedRectangle(cornerRadius: 8))
                             }
                         }
                     }
                 }
                 .padding(10)
-                .background(Color.white.opacity(0.03), in: RoundedRectangle(cornerRadius: 10))
+                .background(Theme.well, in: RoundedRectangle(cornerRadius: 10))
 
                 // Animations Section
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
                         Label(tr("אנימציות מצגת (\(edit.animations.count))", "Animations (\(edit.animations.count))"), systemImage: "sparkles.rectangle.stack")
                             .font(.caption.bold())
-                            .foregroundStyle(.purple)
+                            .foregroundStyle(Theme.accent)
                         Spacer()
                         Button {
                             runEngine("ai_animate", useEdit: true, provider: activeProvider)
@@ -1212,7 +1234,7 @@ struct AIMagicStudioView: View {
                             Label(tr("הצע עם AI", "AI Suggest"), systemImage: "sparkles")
                                 .font(.caption2)
                         }
-                        .buttonStyle(.bordered)
+                        .buttonStyle(.sr(.secondary, size: .small))
                         .controlSize(.mini)
                         .disabled(engine.running || segments.isEmpty)
                     }
@@ -1241,7 +1263,7 @@ struct AIMagicStudioView: View {
                     }
                 }
                 .padding(10)
-                .background(Color.white.opacity(0.03), in: RoundedRectangle(cornerRadius: 10))
+                .background(Theme.well, in: RoundedRectangle(cornerRadius: 10))
             }
             .padding(12)
         }
@@ -1258,14 +1280,14 @@ struct AIMagicStudioView: View {
             .frame(maxWidth: .infinity)
             .padding(.vertical, 6)
             .padding(.horizontal, 6)
-            .background(Color.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 7))
+            .background(Theme.surfaceHover, in: RoundedRectangle(cornerRadius: 7))
         }
         .buttonStyle(.plain)
     }
 
     private func studioAnimationRow(_ binding: Binding<OverlayAnimation>) -> some View {
         let anim = binding.wrappedValue
-        let isExpanded = expandedAnimationID == anim.id
+        let isExpanded = ui.expandedAnimationID == anim.id
         let accentColor = Color(hex: anim.accent)
 
         return VStack(alignment: .leading, spacing: 6) {
@@ -1275,21 +1297,21 @@ struct AIMagicStudioView: View {
                 Button(premiereTimecode(anim.start)) {
                     preview.seek(anim.start)
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(.sr(.secondary, size: .small))
                 .controlSize(.mini)
                 .font(.caption2.monospacedDigit())
                 .environment(\.layoutDirection, .leftToRight)
 
                 Button {
                     withAnimation(.easeInOut(duration: 0.15)) {
-                        expandedAnimationID = isExpanded ? nil : anim.id
+                        ui.expandedAnimationID = isExpanded ? nil : anim.id
                     }
                 } label: {
                     VStack(alignment: .leading, spacing: 1) {
                         Text(anim.title.isEmpty ? OverlayAnimation.typeLabel(anim.type) : anim.title)
                             .font(.caption.weight(.semibold))
                             .lineLimit(1)
-                        Text("\(OverlayAnimation.typeLabel(anim.type)) · \(String(format: "%.1fs", anim.duration))")
+                        Text("\(OverlayAnimation.typeLabel(anim.type)) · \(secondsLabel(anim.duration))")
                             .font(.system(size: 10))
                             .foregroundStyle(.secondary)
                     }
@@ -1303,24 +1325,27 @@ struct AIMagicStudioView: View {
                         .font(.system(size: 9, weight: .bold))
                         .padding(.horizontal, 5)
                         .padding(.vertical, 2)
-                        .background(Color.purple.opacity(0.32), in: Capsule())
+                        .foregroundStyle(Theme.accent)
+                        .background(Theme.accentSoft, in: Capsule())
                 }
 
                 Button {
                     edit.animations.removeAll { $0.id == anim.id }
-                    if expandedAnimationID == anim.id { expandedAnimationID = nil }
+                    if ui.expandedAnimationID == anim.id { ui.expandedAnimationID = nil }
                 } label: {
                     Image(systemName: "trash")
                         .font(.caption2)
-                        .foregroundStyle(.red.opacity(0.85))
+                        .foregroundStyle(Theme.danger)
                 }
                 .buttonStyle(.plain)
+                .help(tr("מחק אנימציה", "Delete animation"))
+                .accessibilityLabel(tr("מחק אנימציה", "Delete animation"))
             }
 
             if isExpanded {
                 VStack(alignment: .leading, spacing: 6) {
                     TextField(tr("כותרת", "Title"), text: binding.title)
-                        .textFieldStyle(.roundedBorder)
+                        .srField()
                         .font(.caption)
 
                     if anim.type != "zoom" && anim.type != "emoji_pop" {
@@ -1331,22 +1356,23 @@ struct AIMagicStudioView: View {
                                 set: { binding.wrappedValue.subtitle = $0.isEmpty ? nil : $0 }
                             )
                         )
-                        .textFieldStyle(.roundedBorder)
+                        .srField()
                         .font(.caption)
                     }
 
                     HStack {
                         Text(tr("משך", "Duration")).font(.caption2).foregroundStyle(.secondary)
                         Slider(value: binding.duration, in: 1.0...12.0, step: 0.5)
-                        Text("\(String(format: "%.1f", anim.duration))s")
+                        Text(secondsLabel(anim.duration))
                             .font(.caption2.monospacedDigit())
+                            .fixedSize()
                     }
                 }
                 .padding(.top, 4)
             }
         }
         .padding(8)
-        .background(Color.black.opacity(0.28), in: RoundedRectangle(cornerRadius: 8))
+        .background(Theme.well, in: RoundedRectangle(cornerRadius: 8))
     }
 
     // MARK: - Studio Helpers
@@ -1413,11 +1439,11 @@ struct AIMagicStudioView: View {
     }
 
     private func addChapterAtPlayhead() {
-        let trimmed = newChapterTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = ui.newChapterTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         let title = trimmed.isEmpty ? tr("פרק \(edit.chapters.count + 1)", "Chapter \(edit.chapters.count + 1)") : trimmed
         edit.chapters.append(ChapterMark(start: preview.time, title: title))
         edit.chapters.sort { $0.start < $1.start }
-        newChapterTitle = ""
+        ui.newChapterTitle = ""
     }
 
     private func addAnimationAtPlayhead(type: String) {
@@ -1466,7 +1492,7 @@ struct AIMagicStudioView: View {
         )
         edit.animations.append(item)
         edit.animations.sort { $0.start < $1.start }
-        expandedAnimationID = item.id
+        ui.expandedAnimationID = item.id
     }
 
     private func overlappingTranscriptText(start: Double, end: Double) -> String? {
@@ -1546,6 +1572,9 @@ struct PremiereTimelineView: View {
     let onSeek: (Double) -> Void
     let onSelectClip: (SocialClip) -> Void
 
+    /// The timeline body is an LTR island; its Hebrew/English track labels still follow the UI direction.
+    @Environment(\.layoutDirection) private var uiDirection
+
     private let headerWidth: CGFloat = 148
     private let rulerHeight: CGFloat = 26
     private let v2Height: CGFloat = 34
@@ -1561,48 +1590,10 @@ struct PremiereTimelineView: View {
 
     var body: some View {
         VStack(spacing: 6) {
-            // Timeline Header & Zoom Controls
-            HStack(spacing: 10) {
-                HStack(spacing: 6) {
-                    Image(systemName: "timeline.selection")
-                        .font(.caption)
-                        .foregroundStyle(.yellow)
-                    Text(tr("ציר זמן NLE (5 ערוצים)", "Premiere NLE Timeline (5 Tracks)"))
-                        .font(.caption.bold())
-                }
-
-                HStack(spacing: 8) {
-                    statChip("\(edit.cuts.filter(\.accepted).count) \(tr("חיתוכים", "cuts"))", color: .red)
-                    statChip("\(edit.chapters.count) \(tr("פרקים", "chapters"))", color: .cyan)
-                    statChip("\(edit.animations.count) \(tr("אנימציות", "anim"))", color: .purple)
-                    statChip("\(edit.clips.count) \(tr("קליפים", "clips"))", color: .yellow)
-                }
-
-                Spacer()
-
-                HStack(spacing: 6) {
-                    Button {
-                        zoom = max(1.0, zoom - 0.5)
-                    } label: {
-                        Image(systemName: "minus.magnifyingglass").font(.caption)
-                    }
-                    .buttonStyle(.borderless)
-
-                    Slider(value: $zoom, in: 1.0...6.0, step: 0.25)
-                        .frame(width: 120)
-
-                    Button {
-                        zoom = min(6.0, zoom + 0.5)
-                    } label: {
-                        Image(systemName: "plus.magnifyingglass").font(.caption)
-                    }
-                    .buttonStyle(.borderless)
-
-                    Text("\(String(format: "%.1fx", zoom))")
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                        .frame(width: 34)
-                }
+            // Timeline Header & Zoom Controls (stat chips are dropped first when the pane is narrow)
+            ViewThatFits(in: .horizontal) {
+                timelineHeader(showChips: true)
+                timelineHeader(showChips: false)
             }
 
             // Pinned Track Headers + Horizontally Zoomable/Scrollable Tracks
@@ -1646,14 +1637,66 @@ struct PremiereTimelineView: View {
                     }
                 }
                 .clipShape(RoundedRectangle(cornerRadius: 8))
-                .overlay(RoundedRectangle(cornerRadius: 8).stroke(.white.opacity(0.10), lineWidth: 1))
+                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Theme.hairline, lineWidth: 0.5))
             }
             .frame(height: totalTracksHeight + 14)
             .environment(\.layoutDirection, .leftToRight)
         }
         .padding(10)
-        .background(Color(red: 0.075, green: 0.084, blue: 0.118), in: RoundedRectangle(cornerRadius: 10))
-        .overlay(RoundedRectangle(cornerRadius: 10).stroke(.white.opacity(0.08), lineWidth: 1))
+        .srSurface(radius: Theme.Radius.md, style: .flat)
+    }
+
+    private func timelineHeader(showChips: Bool) -> some View {
+        HStack(spacing: 10) {
+            HStack(spacing: 6) {
+                Image(systemName: "timeline.selection")
+                    .font(.caption)
+                    .foregroundStyle(Theme.textSecondary)
+                Text(tr("ציר זמן NLE (5 ערוצים)", "Premiere NLE Timeline (5 Tracks)"))
+                    .font(.caption.bold())
+                    .lineLimit(1)
+            }
+
+            if showChips {
+                HStack(spacing: 8) {
+                    statChip("\(edit.cuts.filter(\.accepted).count) \(tr("חיתוכים", "cuts"))", color: Theme.danger)
+                    statChip("\(edit.chapters.count) \(tr("פרקים", "chapters"))", color: Theme.info)
+                    statChip("\(edit.animations.count) \(tr("אנימציות", "anim"))", color: Theme.accent)
+                    statChip("\(edit.clips.count) \(tr("קליפים", "clips"))", color: Theme.warning)
+                }
+            }
+
+            Spacer(minLength: 8)
+
+            HStack(spacing: 6) {
+                Button {
+                    zoom = max(1.0, zoom - 0.5)
+                } label: {
+                    Image(systemName: "minus.magnifyingglass").font(.caption)
+                }
+                .buttonStyle(.borderless)
+                .help(tr("הקטן ציר זמן", "Zoom out timeline"))
+                .accessibilityLabel(tr("הקטן ציר זמן", "Zoom out timeline"))
+
+                Slider(value: $zoom, in: 1.0...6.0, step: 0.25)
+                    .frame(width: 120)
+                    .accessibilityLabel(tr("זום ציר זמן", "Timeline zoom"))
+
+                Button {
+                    zoom = min(6.0, zoom + 0.5)
+                } label: {
+                    Image(systemName: "plus.magnifyingglass").font(.caption)
+                }
+                .buttonStyle(.borderless)
+                .help(tr("הגדל ציר זמן", "Zoom in timeline"))
+                .accessibilityLabel(tr("הגדל ציר זמן", "Zoom in timeline"))
+
+                Text("\(String(format: "%.1fx", zoom))")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .frame(width: 34)
+            }
+        }
     }
 
     private func statChip(_ text: String, color: Color) -> some View {
@@ -1671,8 +1714,8 @@ struct PremiereTimelineView: View {
         VStack(spacing: trackSpacing) {
             HStack {
                 Text(premiereTimecode(time))
-                    .font(.system(size: 11, weight: .bold, design: .monospaced))
-                    .foregroundStyle(.yellow)
+                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(Theme.textPrimary)
                 Spacer()
                 Text(premiereTimecode(duration))
                     .font(.system(size: 10, design: .monospaced))
@@ -1680,19 +1723,19 @@ struct PremiereTimelineView: View {
             }
             .padding(.horizontal, 8)
             .frame(height: rulerHeight)
-            .background(Color(red: 0.095, green: 0.105, blue: 0.145))
+            .background(Theme.surface)
 
-            trackLabelRow(tr("V2 · אנימציות", "V2 · Animations"), color: .purple, height: v2Height)
-            trackLabelRow(tr("V1 · וידאו ו-AI", "V1 · Video & AI"), color: .teal, height: v1Height)
-            trackLabelRow(tr("T1 · כתוביות", "T1 · Captions"), color: .indigo, height: t1Height)
+            trackLabelRow(tr("V2 · אנימציות", "V2 · Animations"), color: Theme.accent, height: v2Height)
+            trackLabelRow(tr("V1 · וידאו ו-AI", "V1 · Video & AI"), color: Theme.info, height: v1Height)
+            trackLabelRow(tr("T1 · כתוביות", "T1 · Captions"), color: Theme.textSecondary, height: t1Height)
             trackLabelRow(
                 tr("A1 · סאונד אולפן", "A1 · Studio Audio"),
-                color: hasCleanAudio ? Color(red: 0.12, green: 0.80, blue: 0.54) : .gray,
+                color: hasCleanAudio ? Theme.success : Theme.textTertiary,
                 height: a1Height
             )
-            trackLabelRow(tr("H1 · 3+3 קליפים", "H1 · 3+3 Clips"), color: .pink, height: h1Height)
+            trackLabelRow(tr("H1 · 3+3 קליפים", "H1 · 3+3 Clips"), color: Theme.warning, height: h1Height)
         }
-        .background(Color(red: 0.065, green: 0.072, blue: 0.102))
+        .background(Theme.canvasDeep)
         .overlay(alignment: .trailing) {
             Rectangle().fill(.white.opacity(0.10)).frame(width: 1)
         }
@@ -1711,7 +1754,8 @@ struct PremiereTimelineView: View {
         }
         .padding(.horizontal, 8)
         .frame(height: height)
-        .background(Color.white.opacity(0.03))
+        .background(Theme.well)
+        .environment(\.layoutDirection, uiDirection)
     }
 
     // MARK: Ruler & Ticks
@@ -1730,7 +1774,7 @@ struct PremiereTimelineView: View {
         }()
 
         return ZStack(alignment: .topLeading) {
-            Color(red: 0.095, green: 0.105, blue: 0.145)
+            Theme.surface
 
             Canvas { ctx, size in
                 let minorStep = interval / 4.0
@@ -1775,12 +1819,12 @@ struct PremiereTimelineView: View {
 
     private func v2AnimationsTrack(width: CGFloat) -> some View {
         ZStack(alignment: .leading) {
-            Color.white.opacity(0.025)
+            Theme.well
 
             ForEach(edit.animations) { anim in
                 let x = xPos(anim.start, width: width)
                 let w = max(14, xPos(anim.end, width: width) - x)
-                let color: Color = anim.type == "zoom" ? .cyan : .purple
+                let color: Color = anim.type == "zoom" ? Theme.info : Theme.accent
 
                 Button {
                     onSeek(anim.start)
@@ -1813,15 +1857,9 @@ struct PremiereTimelineView: View {
     private func v1VideoAndCutsTrack(width: CGFloat) -> some View {
         ZStack(alignment: .topLeading) {
             // Kept Teal/Blue Video Base Bar
-            RoundedRectangle(cornerRadius: 4)
-                .fill(
-                    LinearGradient(
-                        colors: [Color.teal.opacity(0.52), Color.blue.opacity(0.45)],
-                        startPoint: .leading,
-                        endPoint: .trailing
-                    )
-                )
-                .overlay(RoundedRectangle(cornerRadius: 4).stroke(Color.teal.opacity(0.65), lineWidth: 1))
+            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                .fill(Theme.accent.opacity(0.38))
+                .overlay(RoundedRectangle(cornerRadius: 5, style: .continuous).strokeBorder(Theme.accent.opacity(0.7), lineWidth: 0.5))
                 .padding(.top, 18)
                 .frame(width: width, height: v1Height)
 
@@ -1848,7 +1886,7 @@ struct PremiereTimelineView: View {
 
                 Group {
                     if cut.accepted {
-                        HatchedCutView(color: isAI ? .orange : .red)
+                        HatchedCutView(color: isAI ? Theme.warning : Theme.danger)
                     } else {
                         RoundedRectangle(cornerRadius: 3)
                             .fill(Color.gray.opacity(0.10))
@@ -1880,7 +1918,7 @@ struct PremiereTimelineView: View {
                     .foregroundStyle(.black)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
-                    .background(Color.cyan.opacity(0.92), in: RoundedRectangle(cornerRadius: 4))
+                    .background(Theme.info.opacity(0.92), in: RoundedRectangle(cornerRadius: 4))
                 }
                 .buttonStyle(.plain)
                 .frame(maxWidth: 140, alignment: .leading)
@@ -1895,7 +1933,7 @@ struct PremiereTimelineView: View {
 
     private func t1CaptionsTrack(width: CGFloat) -> some View {
         ZStack(alignment: .leading) {
-            Color.white.opacity(0.025)
+            Theme.well
 
             ForEach(Array(segments.enumerated()), id: \.offset) { _, seg in
                 let sx = xPos(seg.start, width: width)
@@ -1907,10 +1945,10 @@ struct PremiereTimelineView: View {
                 } label: {
                     ZStack(alignment: .leading) {
                         RoundedRectangle(cornerRadius: 4)
-                            .fill(Color.indigo.opacity(isCutAccepted ? 0.16 : 0.55))
+                            .fill(Theme.textSecondary.opacity(isCutAccepted ? 0.10 : 0.30))
                             .overlay(
                                 RoundedRectangle(cornerRadius: 4)
-                                    .stroke(Color.indigo.opacity(isCutAccepted ? 0.25 : 0.85), lineWidth: 0.8)
+                                    .stroke(Theme.textSecondary.opacity(isCutAccepted ? 0.20 : 0.55), lineWidth: 0.8)
                             )
                         if sw > 40 {
                             Text(seg.text)
@@ -1934,7 +1972,7 @@ struct PremiereTimelineView: View {
 
     private func a1AudioTrack(width: CGFloat) -> some View {
         let studioActive = hasCleanAudio && useStudioAudio
-        let emerald = studioActive ? Color(red: 0.12, green: 0.82, blue: 0.55) : Color.teal.opacity(0.65)
+        let emerald = studioActive ? Theme.success : Theme.info.opacity(0.65)
 
         return ZStack(alignment: .leading) {
             RoundedRectangle(cornerRadius: 4)
@@ -1981,13 +2019,13 @@ struct PremiereTimelineView: View {
 
     private func h1ClipsTrack(width: CGFloat) -> some View {
         ZStack(alignment: .topLeading) {
-            Color.white.opacity(0.025)
+            Theme.well
 
             ForEach(edit.clips) { clip in
                 let cx = xPos(clip.start, width: width)
                 let cw = max(24, xPos(clip.end, width: width) - cx)
                 let isStory = clip.kind == "story"
-                let color: Color = isStory ? .pink : .yellow
+                let color: Color = isStory ? Theme.accent : Theme.warning
                 let isSelected = selectedClipID == clip.id
                 let laneY: CGFloat = isStory ? 26 : 3
 
@@ -2032,9 +2070,9 @@ struct PremiereTimelineView: View {
 
         return ZStack(alignment: .top) {
             Rectangle()
-                .fill(Color.yellow)
-                .frame(width: 2, height: totalTracksHeight)
-                .shadow(color: .yellow.opacity(0.6), radius: 3)
+                .fill(Color.white)
+                .frame(width: 1.5, height: totalTracksHeight)
+                .shadow(color: .black.opacity(0.5), radius: 2)
 
             // Premiere-style top playhead cap
             Path { p in
@@ -2045,7 +2083,7 @@ struct PremiereTimelineView: View {
                 p.addLine(to: CGPoint(x: 0, y: 9))
                 p.closeSubpath()
             }
-            .fill(Color.yellow)
+            .fill(Color.white)
             .frame(width: 12, height: 15)
         }
         .offset(x: px - 6)

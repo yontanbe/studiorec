@@ -3,12 +3,12 @@ import AppKit
 
 @main
 struct StudioRecApp: App {
+    @NSApplicationDelegateAdaptor(AppLifecycle.self) private var lifecycle
     @StateObject private var recorder = Recorder()
     @StateObject private var library = Library()
     @StateObject private var engine = EngineRunner()
     @StateObject private var mic = MicMonitor()
     @StateObject private var aiAuth = AIAuthManager()
-    @AppStorage("uiLang") private var uiLang = "he"
 
     var body: some Scene {
         Window("StudioRec", id: "main") {
@@ -18,11 +18,11 @@ struct StudioRecApp: App {
                 .environmentObject(engine)
                 .environmentObject(mic)
                 .environmentObject(aiAuth)
-                .environment(\.layoutDirection, uiLang == "en" ? .leftToRight : .rightToLeft)
+                .uiLanguage()
                 .preferredColorScheme(.dark)
-                .tint(.red)
-                .frame(minWidth: 1280, minHeight: 760)
-                .id(uiLang)
+                .tint(Theme.accent)
+                .frame(minWidth: 1100, minHeight: 700)
+                .onAppear { DebugSnapshot.runIfRequested(recorder: recorder, library: library) }
                 .onAppear {
                     recorder.mic = mic
                 }
@@ -36,9 +36,9 @@ struct StudioRecApp: App {
         Settings {
             StudioSettingsView()
                 .environmentObject(aiAuth)
-                .environment(\.layoutDirection, uiLang == "en" ? .leftToRight : .rightToLeft)
+                .uiLanguage()
                 .preferredColorScheme(.dark)
-                .tint(.red)
+                .tint(Theme.accent)
         }
 
         MenuBarExtra {
@@ -47,16 +47,31 @@ struct StudioRecApp: App {
                 .environmentObject(aiAuth)
         } label: {
             HStack(spacing: 4) {
-                Image(systemName: recorder.isRecording
-                      ? (recorder.isPaused ? "pause.circle.fill" : "record.circle.fill")
-                      : "record.circle")
-                    .foregroundStyle(recorder.isRecording ? (recorder.isPaused ? Color.orange : Color.red) : Color.primary)
+                Image(nsImage: MenuBarIcon.image(isRecording: recorder.isRecording, isPaused: recorder.isPaused))
                 if recorder.isRecording {
-                    Text(timeString(recorder.elapsed))
+                    Text(L.ltr(timeString(recorder.elapsed)))
                         .font(.caption.monospacedDigit())
                 }
             }
+            .ltrIsland()
         }
+    }
+}
+
+/// אייקון שורת התפריטים: סמל SF חד (נקודות vector) כ-template במצב רגיל
+/// (מתהפך אוטומטית בין מצב בהיר/כהה), וצבעוני (אדום/כתום) בזמן הקלטה/השהיה.
+enum MenuBarIcon {
+    @MainActor
+    static func image(isRecording: Bool, isPaused: Bool) -> NSImage {
+        let name = isRecording ? (isPaused ? "pause.circle.fill" : "record.circle.fill") : "record.circle"
+        var config = NSImage.SymbolConfiguration(pointSize: 15, weight: .regular, scale: .medium)
+        if isRecording {
+            config = config.applying(.init(paletteColors: [isPaused ? .systemOrange : .systemRed]))
+        }
+        let base = NSImage(systemSymbolName: name, accessibilityDescription: "StudioRec")
+        let image = base?.withSymbolConfiguration(config) ?? NSImage(size: NSSize(width: 18, height: 18))
+        image.isTemplate = !isRecording
+        return image
     }
 }
 
@@ -64,10 +79,12 @@ struct MenuContent: View {
     @EnvironmentObject var recorder: Recorder
     @EnvironmentObject var aiAuth: AIAuthManager
     @Environment(\.openWindow) private var openWindow
+    // התלות ב-uiLang גורמת לתפריט להתרנדר מחדש כשהשפה משתנה.
+    @AppStorage(L.key) private var uiLang = "he"
 
     var body: some View {
         if recorder.isRecording {
-            Text(recorder.isPaused ? "⏸ \(timeString(recorder.elapsed))" : "● REC \(timeString(recorder.elapsed))")
+            Text(recorder.isPaused ? "⏸ \(L.ltr(timeString(recorder.elapsed)))" : "● REC \(L.ltr(timeString(recorder.elapsed)))")
             Button(recorder.isPaused ? tr("המשך הקלטה", "Resume") : tr("השהה הקלטה", "Pause")) {
                 Task { await recorder.togglePause() }
             }
@@ -93,116 +110,204 @@ struct ContentView: View {
     @EnvironmentObject var recorder: Recorder
     @EnvironmentObject var engine: EngineRunner
     @EnvironmentObject var aiAuth: AIAuthManager
-    @AppStorage("uiLang") private var uiLang = "he"
+    @AppStorage(L.key) private var uiLang = "he"
     @State private var selection: String? = "record"
     @State private var showAIAuth = false
+    @FocusState private var sidebarFocused: Bool
+
+    /// Arrow-key navigation: moves selection through "New recording" and the visible recordings.
+    private func moveSelection(_ delta: Int) {
+        let ids = ["record"] + library.visibleSessions.map(\.id)
+        let cur = ids.firstIndex(of: selection ?? "record") ?? 0
+        let next = min(max(cur + delta, 0), ids.count - 1)
+        guard next != cur || !ids.contains(selection ?? "") else { return }
+        withAnimation(Theme.Motion.snappy) { selection = ids[next] }
+    }
+
+    /// הבורר לא כותב ישירות בזמן שה-Picker עדיין מטפל באירוע: הכתיבה נדחית לסיבוב הבא של
+    /// ה-run loop וללא אנימציה, כדי שהחלפת שפה לא תבנה מחדש את ה-hierarchy תוך כדי עדכון.
+    private var languageSelection: Binding<String> {
+        Binding(
+            get: { uiLang == "en" ? "en" : "he" },
+            set: { new in
+                guard new != uiLang else { return }
+                DispatchQueue.main.async {
+                    var t = Transaction()
+                    t.disablesAnimations = true
+                    withTransaction(t) { uiLang = new }
+                }
+            }
+        )
+    }
+
+    /// Sidebar row button: sets the same `selection` state the old List did (spring-animated).
+    private func sidebarButton<Content: View>(tag: String, @ViewBuilder _ content: () -> Content) -> some View {
+        Button {
+            withAnimation(Theme.Motion.snappy) { selection = tag }
+            sidebarFocused = true
+        } label: {
+            content()
+        }
+        .buttonStyle(.plain)
+    }
 
     var body: some View {
         NavigationSplitView {
-            List(selection: $selection) {
-                Label(tr("הקלטה חדשה", "New recording"), systemImage: "record.circle")
-                    .tag("record")
-                Section(tr("הקלטות", "Recordings")) {
-                    ForEach(library.sessions) { s in
-                        Label(s.title, systemImage: s.has("final.mp4") ? "checkmark.seal.fill" : "film")
-                            .tag(s.id)
-                    }
-                }
-            }
-            .navigationSplitViewColumnWidth(min: 210, ideal: 240)
-            .safeAreaInset(edge: .bottom) {
-                VStack(spacing: 8) {
-                    if !engine.isInstalled {
-                        Text(tr("מנוע העיבוד לא מותקן. הרץ install.sh", "Engine not installed. Run install.sh"))
-                            .font(.caption)
-                            .padding(8)
-                            .frame(maxWidth: .infinity)
-                            .background(.orange.opacity(0.25), in: RoundedRectangle(cornerRadius: 8))
-                            .padding(.horizontal, 8)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 2) {
+                    sidebarButton(tag: "record") {
+                        SRSidebarRow(icon: "record.circle", title: tr("הקלטה חדשה", "New recording"),
+                                     isSelected: selection == "record",
+                                     iconTint: selection == "record" ? Theme.record : nil)
                     }
 
-                    // Integrated T3-style AI Accounts + Settings Dock
+                    ProjectSwitcher(library: library)
+                        .padding(.vertical, Theme.Space.xs)
+
+                    SRSidebarSection(tr("הקלטות", "Recordings"), count: library.visibleSessions.isEmpty ? nil : library.visibleSessions.count)
+
+                    if library.visibleSessions.isEmpty {
+                        VStack(spacing: Theme.Space.sm) {
+                            Image(systemName: "film.stack")
+                                .font(.system(size: 20, weight: .regular))
+                                .foregroundStyle(Theme.textTertiary)
+                            Text(tr("אין הקלטות עדיין", "No recordings yet"))
+                                .font(Theme.Typo.subheading)
+                                .foregroundStyle(Theme.textSecondary)
+                            Text(tr("ההקלטות שלך יופיעו כאן אחרי ההקלטה הראשונה.", "Your recordings will appear here after your first take."))
+                                .font(Theme.Typo.caption)
+                                .foregroundStyle(Theme.textTertiary)
+                                .multilineTextAlignment(.center)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.horizontal, Theme.Space.md)
+                        .padding(.vertical, Theme.Space.xl)
+                    } else {
+                        ForEach(library.visibleSessions) { s in
+                            sidebarButton(tag: s.id) {
+                                SRSidebarRow(icon: library.exported.contains(s.id) ? "checkmark.seal.fill" : "film",
+                                             title: s.title,
+                                             isSelected: selection == s.id,
+                                             iconTint: library.exported.contains(s.id) ? Theme.success : nil)
+                            }
+                            .contextMenu {
+                                MoveToProjectMenu(session: s)
+                                Divider()
+                                SessionActionItems(session: s)
+                            }
+                        }
+                    }
+                }
+                .padding(.horizontal, Theme.Space.sm)
+                .padding(.top, 36)  // clears the traffic lights (hidden title bar)
+                .padding(.bottom, Theme.Space.md)
+            }
+            .ignoresSafeArea(.container, edges: .top)
+            .focusable()
+            .focusEffectDisabled()
+            .focused($sidebarFocused)
+            .onKeyPress(.upArrow) { moveSelection(-1); return .handled }
+            .onKeyPress(.downArrow) { moveSelection(1); return .handled }
+            .background(Theme.canvasDeep)
+            .navigationSplitViewColumnWidth(min: 210, ideal: 240)
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                VStack(spacing: Theme.Space.sm) {
+                    if !engine.isInstalled {
+                        Text(tr("מנוע העיבוד לא מותקן. הרץ install.sh", "Engine not installed. Run install.sh"))
+                            .font(Theme.Typo.caption)
+                            .foregroundStyle(Theme.warning)
+                            .multilineTextAlignment(.leading)
+                            .padding(Theme.Space.sm)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Theme.warning.opacity(0.10), in: RoundedRectangle(cornerRadius: Theme.Radius.sm, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: Theme.Radius.sm, style: .continuous).strokeBorder(Theme.warning.opacity(0.3), lineWidth: 0.5))
+                            .padding(.horizontal, Theme.Space.sm)
+                    }
+
+                    // AI accounts + settings dock
                     VStack(spacing: 0) {
                         Button {
                             showAIAuth = true
                         } label: {
-                            HStack(spacing: 8) {
-                                Circle()
-                                    .fill(aiAuth.connectedCount > 0 ? Color.green : Color.orange)
-                                    .frame(width: 8, height: 8)
+                            HStack(spacing: Theme.Space.sm) {
+                                SRStatusDot(tone: aiAuth.connectedCount > 0 ? .success : .warning, size: 7)
                                 VStack(alignment: .leading, spacing: 1) {
                                     Text(tr("\(aiAuth.connectedCount)/4 AI מחוברים", "\(aiAuth.connectedCount)/4 AI connected"))
-                                        .font(.caption.weight(.semibold))
+                                        .font(Theme.Typo.subheading)
+                                        .foregroundStyle(Theme.textPrimary)
+                                        .lineLimit(1)
                                     Text(aiAuth.selectedProvider.displayName)
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
+                                        .font(Theme.Typo.caption)
+                                        .foregroundStyle(Theme.textSecondary)
+                                        .lineLimit(1)
                                 }
-                                Spacer()
+                                Spacer(minLength: 4)
                                 HStack(spacing: 3) {
                                     ForEach(AIProviderKind.allCases) { p in
                                         let st = aiAuth.status(for: p)
-                                        Circle()
-                                            .fill(st.authenticated ? Color.green : (st.installed ? Color.orange : Color.gray.opacity(0.5)))
-                                            .frame(width: 6, height: 6)
+                                        SRStatusDot(tone: st.authenticated ? .success : (st.installed ? .warning : .neutral), size: 5)
                                     }
                                 }
                             }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 8)
+                            .padding(.horizontal, Theme.Space.md)
+                            .padding(.vertical, Theme.Space.sm + 2)
                             .frame(maxWidth: .infinity)
+                            .srHoverHighlight(radius: 0)
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .help(tr("נהל חיבורים ל-Claude, Codex, Antigravity ו-Gemini", "Manage Claude, Codex, Antigravity & Gemini connections"))
 
-                        Rectangle()
-                            .fill(Color.white.opacity(0.08))
-                            .frame(height: 1)
+                        SRDivider()
 
                         SettingsLink {
-                            HStack(spacing: 7) {
-                                Image(systemName: "gearshape.fill")
-                                    .font(.system(size: 11, weight: .semibold))
-                                    .foregroundStyle(.secondary)
+                            HStack(spacing: Theme.Space.sm) {
+                                Image(systemName: "gearshape")
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundStyle(Theme.textSecondary)
                                 Text(tr("הגדרות וחשבונות", "Settings"))
-                                    .font(.caption.weight(.medium))
-                                    .foregroundStyle(.white.opacity(0.88))
-                                Spacer()
-                                Text("⌘,")
-                                    .font(.system(size: 10, weight: .medium, design: .monospaced))
-                                    .foregroundStyle(.secondary)
-                                    .padding(.horizontal, 5)
-                                    .padding(.vertical, 2)
-                                    .background(Color.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 4))
+                                    .font(Theme.Typo.subheading)
+                                    .foregroundStyle(Theme.textPrimary)
+                                Spacer(minLength: 4)
+                                SRKeycap("⌘,")
                             }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 7)
+                            .padding(.horizontal, Theme.Space.md)
+                            .padding(.vertical, Theme.Space.sm)
                             .frame(maxWidth: .infinity)
+                            .srHoverHighlight(radius: 0)
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .help(tr("פתח חלון הגדרות מלא (⌘,)", "Open StudioRec Settings (⌘,)"))
                     }
-                    .background(.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 11))
-                    .overlay(RoundedRectangle(cornerRadius: 11).stroke(.white.opacity(0.09)))
-                    .padding(.horizontal, 8)
+                    .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.md, style: .continuous))
+                    .srSurface(radius: Theme.Radius.md, style: .flat)
+                    .padding(.horizontal, Theme.Space.sm)
 
-                    Picker("", selection: $uiLang) {
+                    Picker("", selection: languageSelection) {
                         Text("עברית").tag("he")
                         Text("English").tag("en")
                     }
                     .pickerStyle(.segmented)
                     .labelsHidden()
-                    .padding([.horizontal, .bottom], 8)
+                    .padding([.horizontal, .bottom], Theme.Space.sm)
                 }
-                .padding(.top, 4)
+                .padding(.top, Theme.Space.sm)
+                .background(Theme.canvasDeep)
+                .overlay(alignment: .top) { SRDivider() }
             }
         } detail: {
+            Group {
             if let sel = selection, sel != "record", let s = library.sessions.first(where: { $0.id == sel }) {
-                EditorView(session: s).id(s.id)
+                // .id כולל את השפה: מסכי הפירוט אינם צופים ב-uiLang בעצמם, ולכן נבנים מחדש בהחלפה.
+                // (ה-id לא על השורש, כדי שה-Picker וה-NavigationSplitView לא יושמדו תוך כדי האירוע.)
+                EditorView(session: s).id("\(s.id)|\(uiLang)")
             } else {
-                RecordView()
+                RecordView().id("record|\(uiLang)")
             }
+            }
+            .ignoresSafeArea(.container, edges: .top)
         }
         .onAppear { library.reload() }
         .onChange(of: recorder.lastSessionURL) { _, url in

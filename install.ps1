@@ -4,6 +4,7 @@
 
     $ErrorActionPreference = 'Stop'
     $ProgressPreference = 'SilentlyContinue'
+    # TLS 1.2+ only (Windows PowerShell 5.1 defaults to older protocols).
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
     $Root = Join-Path $env:USERPROFILE '.studiorec'
     $Bin = Join-Path $Root 'bin'
@@ -24,7 +25,7 @@
         if ($cmd) { $cmd.Source }
     }
 
-    function Install-Package([string] $Id) {
+    function Install-WingetPackage([string] $Id) {
         $winget = Find-Tool winget.exe
         if (!$winget) { return $false }
         & $winget install --id $Id --exact --source winget --accept-package-agreements --accept-source-agreements --disable-interactivity | Out-Host
@@ -39,7 +40,7 @@
         }
         $git = Find-Tool git.exe
         if (!$git) {
-            [void](Install-Package Git.Git)
+            [void](Install-WingetPackage Git.Git)
             $git = Find-Tool git.exe
             if (!$git) {
                 $git = Join-Path $env:ProgramFiles 'Git\cmd\git.exe'
@@ -70,18 +71,39 @@
                 $encoders -match '\blibx264\b' -and $encoders -match '\blibx265\b')
     }
 
-    function Get-Archive([string] $Url, [string] $Name) {
+    function Assert-Sha256([string] $File, [string] $Expected, [string] $Label) {
+        if (!$Expected) {
+            Write-Host "Warning: no published checksum for $Label; skipping integrity check."
+            return
+        }
+        $actual = (Get-FileHash -LiteralPath $File -Algorithm SHA256).Hash
+        if ($actual -ine $Expected.Trim()) {
+            Remove-Item -LiteralPath $File -Force -ErrorAction SilentlyContinue
+            throw "Checksum mismatch for $Label (expected $Expected, got $actual). Download discarded."
+        }
+    }
+
+    function Get-Archive([string] $Url, [string] $Name, [string] $Sha256 = '') {
         $archive = Join-Path $Scratch "$Name.zip"
         $directory = Join-Path $Scratch $Name
         Invoke-WebRequest -UseBasicParsing -Uri $Url -OutFile $archive
+        Assert-Sha256 $archive $Sha256 $Name
         Expand-Archive -LiteralPath $archive -DestinationPath $directory
         return $directory
     }
 
     function Test-Python([string] $Exe, [string[]] $Flags = @()) {
         if (!$Exe) { return $false }
-        & $Exe @Flags -c 'import sys, venv; raise SystemExit(sys.version_info < (3, 10))' 2>$null
-        return $LASTEXITCODE -eq 0
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            & $Exe @Flags -c 'import sys, venv; raise SystemExit(sys.version_info < (3, 10))' 2>$null
+            return $LASTEXITCODE -eq 0
+        } catch {
+            return $false
+        } finally {
+            $ErrorActionPreference = $prevEap
+        }
     }
 
     function Get-Python {
@@ -100,18 +122,36 @@
         }
     }
 
+    function Test-Whisper([string] $Exe) {
+        if (!$Exe) { return $false }
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            $help = (& $Exe --help 2>&1 | Out-String)
+            return ($help -match '--model' -and $help -match '--output-json')
+        } catch {
+            return $false
+        } finally {
+            $ErrorActionPreference = $prevEap
+        }
+    }
+
     function Get-Model([string] $Name, [string] $Url) {
         $target = Join-Path $Models $Name
         if ((Test-Path $target) -and (Get-Item $target).Length -gt 0) { return }
         Write-Host "Downloading $Name"
         $curl = Find-Tool curl.exe
+        $expected = ''
         if ($curl) {
             $prevEap = $ErrorActionPreference
             $ErrorActionPreference = 'Continue'
             try {
-                & $curl -fL --retry 3 --continue-at - -o "$target.part" $Url
+                # Hugging Face publishes the file's SHA-256 as the x-linked-etag header.
+                $head = (& $curl -sI --proto '=https' --tlsv1.2 $Url | Out-String)
+                if ($head -match '(?im)^x-linked-etag:\s*"?([0-9a-f]{64})"?') { $expected = $Matches[1] }
+                & $curl -fL --proto '=https' --tlsv1.2 --retry 3 --continue-at - -o "$target.part" $Url
                 if ($LASTEXITCODE -ne 0) {
-                    & $curl -fL --retry 3 -o "$target.part" $Url
+                    & $curl -fL --proto '=https' --tlsv1.2 --retry 3 -o "$target.part" $Url
                     if ($LASTEXITCODE -ne 0) { throw "Failed to download $Name." }
                 }
             } finally {
@@ -120,6 +160,7 @@
         } else {
             Invoke-WebRequest -UseBasicParsing -Uri $Url -OutFile "$target.part"
         }
+        Assert-Sha256 "$target.part" $expected $Name
         Move-Item -Force "$target.part" $target
     }
 
@@ -127,10 +168,15 @@
         Refresh-Path
         $repo = Get-Repo
         if (!(Test-FFmpeg)) {
-            [void](Install-Package Gyan.FFmpeg)
+            [void](Install-WingetPackage Gyan.FFmpeg)
             if (!(Test-FFmpeg)) {
                 # Gyan's ZIP includes the subtitle filters and both encoders StudioRec uses.
-                $directory = Get-Archive 'https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip' ffmpeg
+                $ffmpegHash = ''
+                try {
+                    $ffmpegHash = ((Invoke-WebRequest -UseBasicParsing -Uri 'https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip.sha256').Content | Out-String).Trim().Split()[0]
+                } catch { }
+                if ($ffmpegHash -notmatch '^[0-9a-fA-F]{64}$') { $ffmpegHash = '' }
+                $directory = Get-Archive 'https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip' ffmpeg $ffmpegHash
                 foreach ($tool in @('ffmpeg.exe', 'ffprobe.exe')) {
                     $exe = Get-ChildItem $directory -Recurse -Filter $tool | Select-Object -First 1
                     if (!$exe) { throw "Missing $tool in FFmpeg archive." }
@@ -140,24 +186,32 @@
             }
         }
         $whisper = Find-Tool whisper-cli.exe
-        if (!$whisper) {
+        if (!(Test-Whisper $whisper)) {
             $arch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
-            $assets = (Invoke-RestMethod -Uri 'https://api.github.com/repos/ggml-org/whisper.cpp/releases/latest').assets
             $names = switch ($arch) {
-                ARM64 { 'whisper-bin-win-cpu-arm64.zip'; 'whisper-bin-x64.zip' }
-                x86 { 'whisper-bin-Win32.zip' }
+                'ARM64' { 'whisper-bin-win-cpu-arm64.zip'; 'whisper-bin-x64.zip' }
+                'x86' { 'whisper-bin-Win32.zip' }
                 default { 'whisper-bin-x64.zip' }
             }
-            $asset = foreach ($name in $names) {
-                $match = $assets | Where-Object { $_.name -eq $name } | Select-Object -First 1
-                if ($match) { $match; break }
+            # The "latest" release is the source tag and carries no binaries; the Windows builds are
+            # attached to separate build releases, so take the newest release that has one.
+            $releases = Invoke-RestMethod -Uri 'https://api.github.com/repos/ggml-org/whisper.cpp/releases?per_page=30'
+            $asset = $null
+            foreach ($release in $releases) {
+                foreach ($name in $names) {
+                    $asset = $release.assets | Where-Object { $_.name -eq $name } | Select-Object -First 1
+                    if ($asset) { break }
+                }
+                if ($asset) { break }
             }
             if (!$asset) { throw "whisper.cpp has no Windows CPU package for $arch." }
-            $directory = Get-Archive $asset.browser_download_url whisper
+            $digest = if ($asset.digest -and $asset.digest -like 'sha256:*') { $asset.digest.Substring(7) } else { '' }
+            $directory = Get-Archive $asset.browser_download_url whisper $digest
             $exe = Get-ChildItem $directory -Recurse -Filter whisper-cli.exe | Select-Object -First 1
             if (!$exe) { throw 'Missing whisper-cli.exe in whisper.cpp archive.' }
             # Keep Windows DLLs and CPU backends alongside the executable.
             Copy-Item -Force -Recurse (Join-Path $exe.DirectoryName '*') $Bin
+            if (!(Test-Whisper (Join-Path $Bin 'whisper-cli.exe'))) { throw 'whisper-cli.exe does not run on this PC.' }
         }
 
         $Venv = Join-Path $Root 'venv'
@@ -165,7 +219,7 @@
         if (!(Test-Path $python) -or !(Test-Python $python)) {
             $base = Get-Python
             if (!$base) {
-                [void](Install-Package Python.Python.3.12)
+                [void](Install-WingetPackage Python.Python.3.12)
                 $base = Get-Python
             }
             if (!$base) { throw 'Install Python 3.10 or later from python.org, then rerun the StudioRec installer.' }
@@ -208,7 +262,9 @@ if errorlevel 1 pause
         $shortcut.Save()
 
         & $python (Join-Path $Engine 'studio_web.py') --ai-status
-        Write-Host 'Open StudioRec with the desktop shortcut.'
+        Write-Host 'Noise reduction engine: noisereduce (DeepFilterNet is not installed on Windows).'
+        Write-Host 'Open StudioRec with the desktop shortcut. Re-running this installer is safe.'
+        Write-Host 'In the browser, allow Screen, Camera and Microphone access once when asked.'
     } finally {
         Remove-Item -LiteralPath $Scratch -Recurse -Force -ErrorAction SilentlyContinue
     }

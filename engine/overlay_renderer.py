@@ -8,14 +8,6 @@ from pathlib import Path
 from PIL import Image, ImageColor, ImageDraw, ImageFilter, ImageFont, features
 
 try:
-    from bidi import get_display
-except ImportError:
-    try:
-        from bidi.algorithm import get_display
-    except ImportError:
-        get_display = None
-
-try:
     from arabic_reshaper import reshape
 except ImportError:
     reshape = None
@@ -73,12 +65,34 @@ def font(size, bold=True):
         "DejaVuSans.ttf",
         "Arial.ttf",
     ]
+    fallback = None
     for path in candidates:
         try:
-            return ImageFont.truetype(path, max(1, int(size)))
+            face = ImageFont.truetype(path, max(1, int(size)))
         except OSError:
             continue
+        # NotoSans-Bold and friends load fine but draw Hebrew as empty boxes; keep looking.
+        if has_hebrew(face):
+            return face
+        fallback = fallback or face
+    if fallback is not None:
+        return fallback
     raise RuntimeError("Install a Hebrew-capable Arial or DejaVu Sans font.")
+
+
+def has_hebrew(face) -> bool:
+    try:
+        return face.getmask("\u05d0").tobytes() != face.getmask("\U0010fffe").tobytes()
+    except Exception:
+        return True
+
+
+def caption_bottom(width, height):
+    """Distance from the bottom edge to the lowest caption line.
+
+    Portrait video keeps captions above the reel/story controls (about the bottom 14%).
+    """
+    return round(height * (0.14 if height > width else 0.085))
 
 
 def rtl(line):
@@ -89,50 +103,175 @@ def rtl(line):
     return False
 
 
+_BRACKETS = {"(": ")", "[": "]", "{": "}"}
+_CLOSERS = {v: k for k, v in _BRACKETS.items()}
+_MIRROR = str.maketrans("()[]{}<>\u00ab\u00bb", ")(][}{><\u00bb\u00ab")
+
+
+def bidi_levels(line, base=None):
+    """Unicode Bidirectional Algorithm (UAX #9) for a single line without explicit embeddings.
+
+    Returns (levels, classes): the resolved embedding level of every character.
+    """
+    chars = list(line)
+    n = len(chars)
+    cls = [unicodedata.bidirectional(c) for c in chars]
+    if base is None:
+        base = 1 if rtl(line) else 0
+    sos = "R" if base else "L"
+    strong = ("L", "R", "AL")
+    # W1: a combining mark takes the class of the character before it.
+    prev = sos
+    for i in range(n):
+        if cls[i] == "NSM":
+            cls[i] = prev
+        elif cls[i] in ("BN", "LRE", "RLE", "LRO", "RLO", "PDF", "LRI", "RLI", "FSI", "PDI"):
+            cls[i] = "ON"
+        prev = cls[i]
+    # W2: European digits after Arabic letters become Arabic digits.
+    last = sos
+    for i in range(n):
+        if cls[i] in strong:
+            last = cls[i]
+        elif cls[i] == "EN" and last == "AL":
+            cls[i] = "AN"
+    # W3
+    cls = ["R" if c == "AL" else c for c in cls]
+    # W4: a lone separator between two numbers of the same kind joins them.
+    for i in range(1, n - 1):
+        if cls[i] == "ES" and cls[i - 1] == cls[i + 1] == "EN":
+            cls[i] = "EN"
+        elif cls[i] == "CS" and cls[i - 1] == cls[i + 1] and cls[i - 1] in ("EN", "AN"):
+            cls[i] = cls[i - 1]
+    # W5: terminators next to European digits become digits.
+    i = 0
+    while i < n:
+        if cls[i] == "ET":
+            j = i
+            while j < n and cls[j] == "ET":
+                j += 1
+            if (i > 0 and cls[i - 1] == "EN") or (j < n and cls[j] == "EN"):
+                cls[i:j] = ["EN"] * (j - i)
+            i = j
+        else:
+            i += 1
+    # W6, W7
+    cls = ["ON" if c in ("ES", "ET", "CS") else c for c in cls]
+    last = sos
+    for i in range(n):
+        if cls[i] in ("L", "R"):
+            last = cls[i]
+        elif cls[i] == "EN" and last == "L":
+            cls[i] = "L"
+    # N0: paired brackets follow the text they enclose.
+    embedding = "R" if base else "L"
+    stack, pairs = [], []
+    for i, ch in enumerate(chars):
+        if cls[i] != "ON":
+            continue
+        if ch in _BRACKETS:
+            stack.append((_BRACKETS[ch], i))
+        elif ch in _CLOSERS:
+            for depth in range(len(stack) - 1, -1, -1):
+                if stack[depth][0] == ch:
+                    pairs.append((stack[depth][1], i))
+                    del stack[depth:]
+                    break
+    def direction(c):
+        return "R" if c in ("R", "EN", "AN") else "L" if c == "L" else None
+    for open_i, close_i in sorted(pairs):
+        inside = {direction(c) for c in cls[open_i + 1:close_i]} - {None}
+        if not inside:
+            continue
+        if embedding in inside:
+            resolved = embedding
+        else:
+            opposite = next(iter(inside))
+            before = embedding
+            for c in reversed(cls[:open_i]):
+                if direction(c):
+                    before = direction(c)
+                    break
+            resolved = opposite if before == opposite else embedding
+        cls[open_i] = cls[close_i] = resolved
+    # N1/N2: neutrals between like directions take that direction, otherwise the paragraph's.
+    neutral = ("B", "S", "WS", "ON")
+    i = 0
+    while i < n:
+        if cls[i] in neutral:
+            j = i
+            while j < n and cls[j] in neutral:
+                j += 1
+            left = direction(cls[i - 1]) if i > 0 else embedding
+            right = direction(cls[j]) if j < n else embedding
+            cls[i:j] = [left if left == right else embedding] * (j - i)
+            i = j
+        else:
+            i += 1
+    # I1/I2
+    levels = []
+    for c in cls:
+        if base:
+            levels.append(base + 1 if c in ("L", "EN", "AN") else base)
+        else:
+            levels.append(base + 1 if c == "R" else base + 2 if c in ("EN", "AN") else base)
+    # L1: trailing whitespace belongs to the paragraph level.
+    original = [unicodedata.bidirectional(c) for c in chars]
+    for i in range(n - 1, -1, -1):
+        if original[i] in ("WS", "S", "B"):
+            levels[i] = base
+        else:
+            break
+    return levels, cls
+
+
+def ass_embed(line):
+    """Wrap a logical line in explicit direction controls for libass.
+
+    libass/fribidi builds without UBA 6.3 bracket pairing misplace `(word)` inside Hebrew text,
+    so left-to-right runs are fixed explicitly using the levels resolved above.
+    """
+    if not rtl(line):
+        return "\u202a" + line + "\u202c"
+    levels, _ = bidi_levels(line, base=1)
+    out, i, n = [], 0, len(line)
+    while i < n:
+        if levels[i] >= 2:
+            j = i
+            while j < n and levels[j] >= 2:
+                j += 1
+            out.append("\u202a" + line[i:j] + "\u202c")
+            i = j
+        else:
+            out.append(line[i])
+            i += 1
+    return "\u202b" + "".join(out) + "\u202c"
+
+
 def visual(line):
     if RAQM:
         return line  # FreeType/RAQM shapes logical text and resolves BiDi itself.
     if reshape and re.search(r"[\u0600-\u06ff]", line):
         line = reshape(line)
-    if get_display:
-        return get_display(line)
-    # Resolve neutral groups between like-direction neighbours. Keep English phrases,
-    # numbers and combining marks intact when reversing runs on a basic FreeType build.
-    base = "R" if rtl(line) else "L"
-    groups = []
-    for ch in line:
-        if groups and unicodedata.combining(ch):
-            groups[-1] += ch
-        else:
-            groups.append(ch)
-    directions = []
-    for group in groups:
-        direction = unicodedata.bidirectional(group[0])
-        directions.append("R" if direction in ("R", "AL") else "L" if direction in ("L","EN","AN") else None)
-    previous = base
-    i = 0
-    while i < len(groups):
-        if directions[i]:
-            previous = directions[i]
-            i += 1
-            continue
-        end = i + 1
-        while end < len(groups) and not directions[end]:
-            end += 1
-        following = directions[end] if end < len(groups) else base
-        directions[i:end] = [previous if previous == following else base] * (end - i)
-        i = end
-    runs = []
-    i = 0
-    mirror = str.maketrans("()[]{}<>", ")(][}{><")
-    while i < len(groups):
-        end = i + 1
-        while end < len(groups) and directions[end] == directions[i]:
-            end += 1
-        run = groups[i:end]
-        runs.append("".join(reversed(run)).translate(mirror) if directions[i] == "R" else "".join(run))
-        i = end
-    return "".join(reversed(runs) if base == "R" else runs)
+    if not any(unicodedata.bidirectional(c) in ("R", "AL", "AN") for c in line):
+        return line
+    levels, _ = bidi_levels(line)
+    chars = list(line)
+    order = list(range(len(chars)))
+    top, bottom = max(levels), min((v for v in levels if v % 2), default=None)
+    if bottom is not None:
+        for level in range(top, bottom - 1, -1):  # L2
+            i = 0
+            while i < len(order):
+                if levels[order[i]] >= level:
+                    j = i
+                    while j < len(order) and levels[order[j]] >= level:
+                        j += 1
+                    order[i:j] = reversed(order[i:j])
+                    i = j
+                else:
+                    i += 1
+    return "".join(chars[k].translate(_MIRROR) if levels[k] % 2 else chars[k] for k in order)  # L4
 
 
 def wrap(text, face, limit):
@@ -313,6 +452,11 @@ def render_circle_mask(d: int, border: int, out_path_mask: Path, out_path_ring: 
     ring.resize((size // 3, size // 3), LANCZOS).save(out_path_ring)
 
 
+def caption_strip(width, height):
+    """Height of the bottom band of the frame that a caption image needs to cover."""
+    return max(2, round(height * (0.6 if height > width else 0.5)))
+
+
 def render_caption_png(text: str, style: str, width: int, height: int, out_path: Path):
     image = Image.new("RGBA", (width, height))
     draw = ImageDraw.Draw(image)
@@ -320,12 +464,12 @@ def render_caption_png(text: str, style: str, width: int, height: int, out_path:
     face = font(size)
     lines = wrap(text, face, width * 0.84)
     advance = round(size * 1.35)
-    while size > 10 and advance * len(lines) > height * 0.39:
+    while size > 10 and advance * len(lines) > height * 0.39:  # stays within caption_strip()
         size = max(10, int(size * .85))
         face = font(size)
         lines = wrap(text, face, width * 0.84)
         advance = round(size * 1.35)
-    y = height - round(height * 0.085) - advance * len(lines)
+    y = height - caption_bottom(width, height) - advance * len(lines)
     for line in lines:
         display = visual(line)
         xy = (width // 2, y)

@@ -19,6 +19,8 @@ final class LiveCameraPipeline: NSObject, ObservableObject {
     private var previewRequest: Task<Void, Never>?
     private var generation = 0
     private var recording = false
+    /// True from startPreview until stopPreview; lets the app restart a preview that died with its device.
+    private(set) var previewWanted = false
 
     override init() {
         super.init()
@@ -26,9 +28,17 @@ final class LiveCameraPipeline: NSObject, ObservableObject {
             guard let self, self.generation == generation else { return }
             self.previewImage = image
         }
+        worker.onSessionFailure = { [weak self] generation in
+            guard let self, self.generation == generation, !self.recording else { return }
+            // The device went away or was taken over: show that instead of a frozen frame, and allow a restart.
+            self.isRunning = false
+            self.previewImage = nil
+            self.requestedDevice = nil
+        }
     }
 
     func startPreview(deviceID: String) {
+        previewWanted = true
         guard !recording, requestedDevice != deviceID else { return }
         previewRequest?.cancel()
         requestedDevice = deviceID
@@ -50,6 +60,7 @@ final class LiveCameraPipeline: NSObject, ObservableObject {
 
     func stopPreview() {
         guard !recording else { return }
+        previewWanted = false
         previewRequest?.cancel()
         previewRequest = nil
         requestedDevice = nil
@@ -61,14 +72,6 @@ final class LiveCameraPipeline: NSObject, ObservableObject {
 
     func setCamera(deviceID: String) {
         startPreview(deviceID: deviceID)
-    }
-
-    func startRecording(to url: URL) throws {
-        try startRecording(to: url, timeline: CaptureTimeline(primary: .camera))
-    }
-
-    func stopRecording() async {
-        _ = await finishRecording()
     }
 
     func prepareForRecording(deviceID: String) async throws {
@@ -97,9 +100,14 @@ final class LiveCameraPipeline: NSObject, ObservableObject {
         if self.generation == generation { isRunning = true }
     }
 
-    func startRecording(to url: URL, timeline: CaptureTimeline) throws {
+    /// Hops to the capture queue without blocking the main thread if that queue is busy opening a device.
+    func startRecording(to url: URL, timeline: CaptureTimeline) async throws {
         guard !recording else { throw captureError(tr("המצלמה כבר מקליטה", "The camera is already recording")) }
-        try worker.queue.sync { try worker.startRecording(to: url, timeline: timeline) }
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            worker.queue.async { [worker] in
+                continuation.resume(with: Result { try worker.startRecording(to: url, timeline: timeline) })
+            }
+        }
         recording = true
     }
 
@@ -119,6 +127,7 @@ private final class CameraCapture: NSObject, AVCaptureVideoDataOutputSampleBuffe
     let queue = DispatchQueue(label: "studiorec.camera.video", qos: .userInitiated)
     var background = BackgroundConfig()
     var onPreview: (@MainActor (CGImage, Int) -> Void)?
+    var onSessionFailure: (@MainActor (Int) -> Void)?
 
     private let compositor = CameraBackgroundCompositor()
     private let previewSlot = DispatchSemaphore(value: 1)
@@ -132,6 +141,7 @@ private final class CameraCapture: NSObject, AVCaptureVideoDataOutputSampleBuffe
     private var timeline: CaptureTimeline?
     private var movie: CaptureMovieWriter?
     private var recordingError: Error?
+    private var movieSize: (width: Int, height: Int)?
 
     func start(deviceID: String, generation: Int) throws {
         self.generation = generation
@@ -142,15 +152,21 @@ private final class CameraCapture: NSObject, AVCaptureVideoDataOutputSampleBuffe
         }
 
         let session = AVCaptureSession()
-        session.sessionPreset = session.canSetSessionPreset(.hd1920x1080) ? .hd1920x1080 : .high
         let input = try AVCaptureDeviceInput(device: device)
         let output = AVCaptureVideoDataOutput()
         output.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
         output.alwaysDiscardsLateVideoFrames = true
+        // The preset must be one this device supports, chosen with the input attached: an empty session reports 1080p
+        // as settable, and then refuses a 720p camera (the built-in FaceTime camera) with "could not open".
         guard session.canAddInput(input) else {
             throw captureError(tr("לא ניתן לפתוח את המצלמה", "Could not open the camera"))
         }
         session.addInput(input)
+        for preset in [AVCaptureSession.Preset.hd1920x1080, .hd1280x720, .high]
+        where device.supportsSessionPreset(preset) && session.canSetSessionPreset(preset) {
+            session.sessionPreset = preset
+            break
+        }
         guard session.canAddOutput(output) else {
             throw captureError(tr("לא ניתן להציג את המצלמה", "Could not connect the camera output"))
         }
@@ -169,12 +185,46 @@ private final class CameraCapture: NSObject, AVCaptureVideoDataOutputSampleBuffe
         guard session.isRunning else {
             throw captureError(tr("המצלמה לא הופעלה", "The camera did not start"))
         }
+        observeRuntimeErrors(of: session)
         self.session = session
         activeOutput = output
         self.deviceID = deviceID
     }
 
+    private var runtimeObserver: NSObjectProtocol?
+    private static let mediaServicesWereReset = -11819   // AVErrorMediaServicesWereReset
+
+    /// A camera that is unplugged or taken over mid-recording stops delivering frames; record why once.
+    private func observeRuntimeErrors(of session: AVCaptureSession) {
+        if let runtimeObserver { NotificationCenter.default.removeObserver(runtimeObserver) }
+        runtimeObserver = NotificationCenter.default.addObserver(
+            forName: .AVCaptureSessionRuntimeError, object: session, queue: nil
+        ) { [weak self] note in
+            let error = note.userInfo?[AVCaptureSessionErrorKey] as? Error
+            guard let self else { return }
+            self.queue.async {
+                // The capture daemon restarting is recoverable: start the same session again.
+                if (error as NSError?)?.code == Self.mediaServicesWereReset, let session = self.session, !session.isRunning {
+                    session.startRunning()
+                    if session.isRunning { return }
+                }
+                if self.timeline != nil {
+                    if self.recordingError == nil {
+                        self.recordingError = error ?? captureError(tr("המצלמה נותקה", "The camera stopped unexpectedly"))
+                    }
+                } else {
+                    let generation = self.generation
+                    DispatchQueue.main.async { [onSessionFailure = self.onSessionFailure] in onSessionFailure?(generation) }
+                }
+            }
+        }
+    }
+
     func stop() {
+        if let runtimeObserver {
+            NotificationCenter.default.removeObserver(runtimeObserver)
+            self.runtimeObserver = nil
+        }
         activeOutput = nil
         session?.stopRunning()
         session = nil
@@ -191,6 +241,7 @@ private final class CameraCapture: NSObject, AVCaptureVideoDataOutputSampleBuffe
         self.timeline = timeline
         recordingURL = url
         recordingError = nil
+        movieSize = nil
     }
 
     func finishRecording(completion: @escaping (Error?) -> Void) {
@@ -202,6 +253,7 @@ private final class CameraCapture: NSObject, AVCaptureVideoDataOutputSampleBuffe
         timeline = nil
         recordingURL = nil
         recordingError = nil
+        movieSize = nil
         guard let writer else {
             completion(error ?? captureError(tr("לא התקבלו תמונות מהמצלמה", "No camera frames were captured")))
             return
@@ -221,7 +273,12 @@ private final class CameraCapture: NSObject, AVCaptureVideoDataOutputSampleBuffe
             let shouldPreview = now - lastPreviewTime >= 33_000_000 && previewSlot.wait(timeout: .now()) == .success
             let pts = hostTime(of: sampleBuffer, from: session?.synchronizationClock)
             let origin = timeline?.origin(for: .camera, at: pts)
-            let shouldRecord = origin.map { pts >= $0 } == true && recordingError == nil
+            let width = CVPixelBufferGetWidth(pixels)
+            let height = CVPixelBufferGetHeight(pixels)
+            // The movie is created at the first frame's size; a camera that changes format mid-recording
+            // would otherwise write mismatched buffers, so those frames are skipped.
+            let sizeMatches = movieSize.map { $0.width == width && $0.height == height } ?? true
+            let shouldRecord = origin.map { pts >= $0 } == true && recordingError == nil && sizeMatches
             guard shouldPreview || shouldRecord else { return }
 
             let orientation: CGImagePropertyOrientation = mirrorInSoftware ? .upMirrored : .up
@@ -231,9 +288,9 @@ private final class CameraCapture: NSObject, AVCaptureVideoDataOutputSampleBuffe
             if let origin, shouldRecord, let url = recordingURL {
                 do {
                     if movie == nil {
-                        movie = try CaptureMovieWriter(url: url, width: CVPixelBufferGetWidth(pixels),
-                                                       height: CVPixelBufferGetHeight(pixels), codec: .h264,
+                        movie = try CaptureMovieWriter(url: url, width: width, height: height, codec: .h264,
                                                        bitRate: 14_000_000, systemAudio: false)
+                        movieSize = (width, height)
                     }
                     let duration = CMSampleBufferGetDuration(sampleBuffer)
                     try movie?.appendVideo(at: pts, origin: origin, duration: duration) { pool in

@@ -150,6 +150,38 @@ final class PreviewModel: ObservableObject {
     }
 }
 
+// MARK: - מצב ממשק ששורד החלפת שפה
+
+/// UI state that must survive a rebuild of `EditorView` (the main window re-creates the editor with
+/// `.id("<session>|<uiLang>")` whenever the interface language flips). Single slot: only the session
+/// currently being edited is kept, so switching to another recording releases the old player.
+@MainActor
+final class EditorSessionState: ObservableObject {
+    private static var current: EditorSessionState?
+
+    static func shared(for sessionID: String) -> EditorSessionState {
+        if let existing = current, existing.sessionID == sessionID { return existing }
+        let fresh = EditorSessionState(sessionID: sessionID)
+        current = fresh
+        return fresh
+    }
+
+    let sessionID: String
+    let preview = PreviewModel()
+    let studio = MagicStudioUIState()
+
+    @Published var markIn: Double? = nil
+    @Published var aiInstruction = ""
+    @Published var showLog = false
+    @Published var showAIAuth = false
+    @Published var showMagicStudio = false
+    @Published var showSavePreset = false
+    @Published var newPresetName = ""
+    @Published var expandedAnimationID: String? = nil
+
+    private init(sessionID: String) { self.sessionID = sessionID }
+}
+
 // MARK: - העורך
 
 struct EditorView: View {
@@ -157,21 +189,26 @@ struct EditorView: View {
     @EnvironmentObject var engine: EngineRunner
     @EnvironmentObject var aiAuth: AIAuthManager
 
-    @StateObject private var preview = PreviewModel()
+    // The main window rebuilds this view (`.id(... | uiLang)`) when the UI language changes.
+    // Everything the user could lose by that (playhead, pending cut mark, typed AI instruction,
+    // open sheets, Magic Studio selection) lives in `state`, which outlives the rebuild.
+    // `edit` / `segments` are persisted to disk on every change and reloaded in `.task`.
+    @ObservedObject private var state: EditorSessionState
+    @ObservedObject private var preview: PreviewModel
     @State private var edit = EditState()
     @State private var segments: [Segment] = []
-    @State private var markIn: Double? = nil
     @State private var loaded = false
-    @State private var aiInstruction = ""
-    @State private var showLog = false
-    @State private var showAIAuth = false
-    @State private var showMagicStudio = false
 
     @State private var customPresets: [TemplatePreset] = []
-    @State private var showSavePreset = false
-    @State private var newPresetName = ""
-    @State private var expandedAnimationID: String? = nil
     @State private var hadCleanAudio = false
+    @Environment(\.layoutDirection) private var layoutDirection
+
+    init(session: RecSession) {
+        self.session = session
+        let shared = EditorSessionState.shared(for: session.id)
+        _state = ObservedObject(wrappedValue: shared)
+        _preview = ObservedObject(wrappedValue: shared.preview)
+    }
 
     private var hasCam: Bool { session.has("camera.mov") }
     private var hasScreen: Bool { session.has("screen.mov") }
@@ -186,30 +223,24 @@ struct EditorView: View {
     }
 
     var body: some View {
+        // HSplitView does not reliably mirror with the layout direction, so the pane order is decided
+        // here: LTR = [stage | transcript | inspector], RTL = [inspector | transcript | stage].
+        // Each pane then gets the real UI direction back so its own content mirrors normally.
+        let uiDirection = layoutDirection
         HSplitView {
-            VStack(spacing: 12) {
-                header
-                stage
-                transport
-                TimelineBar(
-                    duration: preview.duration,
-                    time: preview.time,
-                    edit: edit,
-                    segments: segments,
-                    markers: session.markers,
-                    markIn: markIn
-                ) { preview.seek($0) }
-                aiBar
+            if uiDirection == .rightToLeft {
+                inspectorPane.environment(\.layoutDirection, uiDirection)
+                transcriptPane.environment(\.layoutDirection, uiDirection)
+                stagePane.environment(\.layoutDirection, uiDirection)
+            } else {
+                stagePane.environment(\.layoutDirection, uiDirection)
+                transcriptPane.environment(\.layoutDirection, uiDirection)
+                inspectorPane.environment(\.layoutDirection, uiDirection)
             }
-            .padding(16)
-            .frame(minWidth: 560, maxWidth: .infinity)
-
-            transcriptPanel
-                .frame(minWidth: 270, idealWidth: 330, maxWidth: 440)
-
-            inspector
-                .frame(minWidth: 300, idealWidth: 340, maxWidth: 420)
         }
+        .environment(\.layoutDirection, .leftToRight)
+        .background(Theme.canvas)
+        .tint(Theme.accent)
         .task {
             customPresets = TemplatePreset.loadCustom()
             var loadedEdit = EditState.load(session)
@@ -222,7 +253,8 @@ struct EditorView: View {
             syncPreviewState()
             loaded = true
             if session.needsPrepare {
-                engine.run("prepare", session: session)
+                // A language-switch rebuild re-runs this task; never start a second "prepare".
+                if !engine.running { engine.run("prepare", session: session) }
             } else {
                 await preview.load(
                     session,
@@ -260,20 +292,61 @@ struct EditorView: View {
             }
         }
         .onDisappear { preview.pause() }
-        .sheet(isPresented: $showAIAuth) {
+        .sheet(isPresented: $state.showAIAuth) {
             AIAuthSheet()
                 .environmentObject(aiAuth)
+                .environment(\.layoutDirection, uiDirection)
         }
-        .sheet(isPresented: $showMagicStudio) {
+        .sheet(isPresented: $state.showMagicStudio) {
             AIMagicStudioView(
                 preview: preview,
                 edit: $edit,
                 segments: $segments,
-                session: session
+                session: session,
+                ui: state.studio
             )
             .environmentObject(engine)
             .environmentObject(aiAuth)
+            .environment(\.layoutDirection, uiDirection)
         }
+    }
+
+    private var stagePane: some View {
+        VStack(spacing: 0) {
+            header
+            VStack(spacing: Theme.Space.md) {
+                stage
+                transport
+                TimelineBar(
+                    duration: preview.duration,
+                    time: preview.time,
+                    edit: edit,
+                    segments: segments,
+                    markers: session.markers,
+                    markIn: state.markIn
+                ) { preview.seek($0) }
+            }
+            .padding(.horizontal, Theme.Space.lg)
+            .padding(.top, Theme.Space.md)
+            aiBar
+                .padding(.horizontal, Theme.Space.lg)
+                .padding(.top, Theme.Space.md)
+                .padding(.bottom, Theme.Space.lg)
+        }
+        .frame(minWidth: 440, maxWidth: .infinity)
+        .background(Theme.canvas)
+    }
+
+    private var transcriptPane: some View {
+        transcriptPanel
+            .frame(minWidth: 210, idealWidth: 330, maxWidth: 440)
+            .background(Theme.canvasDeep)
+    }
+
+    private var inspectorPane: some View {
+        inspector
+            .frame(minWidth: 240, idealWidth: 340, maxWidth: 420)
+            .background(Theme.canvasDeep)
     }
 
     private func syncPreviewState() {
@@ -313,47 +386,42 @@ struct EditorView: View {
     // MARK: - כותרת
 
     private var header: some View {
-        HStack(spacing: 10) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(session.title).font(.title2.bold())
-                Text(statusLine).font(.caption).foregroundStyle(.secondary)
+        SRTopBar(reservesWindowControls: true) {
+            VStack(alignment: .leading, spacing: 1) {
+                Text(session.title)
+                    .font(Theme.Typo.heading)
+                    .foregroundStyle(Theme.textPrimary)
+                    .lineLimit(1)
+                Text(statusLine)
+                    .font(Theme.Typo.caption)
+                    .foregroundStyle(Theme.textSecondary)
+                    .lineLimit(1)
             }
-            Spacer()
-            magicStudioLauncherButton(compact: false)
+        } trailing: {
+            magicStudioLauncherButton(compact: true)
             Button {
-                NSWorkspace.shared.activateFileViewerSelecting([session.url])
+                saveAndRun("export_audio", args: ["--title", session.title])
             } label: {
-                Label(tr("תיקייה", "Folder"), systemImage: "folder")
+                Label(tr("ייצוא MP3", "Export MP3"), systemImage: "waveform")
+                    .lineLimit(1)
             }
+            .buttonStyle(.sr(.secondary, size: .small))
+            .disabled(engine.running || !session.has("mic.wav"))
+            .help(tr("מייצא podcast.mp3 (192kbps, -14 LUFS) לתיקיית ההקלטה", "Export MP3 (podcast audio): writes podcast.mp3 (192 kbps, -14 LUFS) to the recording folder"))
+            SessionActions(session: session)
         }
     }
 
     private func magicStudioLauncherButton(compact: Bool) -> some View {
         Button {
-            showMagicStudio = true
+            state.showMagicStudio = true
         } label: {
-            HStack(spacing: 6) {
-                Image(systemName: "sparkles.tv.fill")
-                    .font(compact ? .caption : .callout)
-                Text(tr("✨ אולפן קסם AI (פרמייר + 3+3 קליפים)", "✨ Open AI Magic Studio"))
-                    .font(compact ? .caption.weight(.bold) : .callout.weight(.bold))
-                    .lineLimit(1)
-            }
-            .foregroundStyle(.white)
-            .padding(.horizontal, compact ? 12 : 14)
-            .padding(.vertical, compact ? 6 : 7)
-            .background(
-                LinearGradient(
-                    colors: [Color(red: 0.50, green: 0.22, blue: 0.96), Color(red: 0.94, green: 0.28, blue: 0.56)],
-                    startPoint: .leading,
-                    endPoint: .trailing
-                ),
-                in: Capsule()
-            )
-            .overlay(Capsule().stroke(.white.opacity(0.28), lineWidth: 1))
-            .shadow(color: Color(red: 0.66, green: 0.24, blue: 0.94).opacity(0.5), radius: 9, y: 2)
+            Label(compact ? tr("✨ אולפן קסם AI", "✨ Magic Studio")
+                          : tr("✨ אולפן קסם AI (פרמייר + 3+3 קליפים)", "✨ Open AI Magic Studio"),
+                  systemImage: "sparkles.tv.fill")
+                .lineLimit(1)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.sr(.primary, size: compact ? .small : .regular))
         .help(tr("פתח את חלון העריכה והקליפים המתקדם בסגנון Premiere", "Open Premiere-style AI Magic Studio & 3+3 Clips"))
     }
 
@@ -382,7 +450,7 @@ struct EditorView: View {
             hasCam: hasCam,
             hasScreen: hasScreen
         )
-        .frame(minHeight: 330)
+        .frame(minHeight: 260)
     }
 
     private var currentIndex: Int? {
@@ -392,46 +460,74 @@ struct EditorView: View {
     // MARK: - שליטה + Studio Audio A/B
 
     private var transport: some View {
+        // Play + timecode are a transport cluster: always LTR. The trim/cut buttons mirror with the UI.
+        // When the stage pane is narrow (1100pt window, Hebrew labels) the buttons wrap to a second row.
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 10) {
+                playCluster
+                Spacer(minLength: 8)
+                trimButtons
+            }
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 10) {
+                    playCluster
+                    Spacer(minLength: 0)
+                }
+                HStack(spacing: 8) {
+                    trimButtons
+                    Spacer(minLength: 0)
+                }
+            }
+        }
+    }
+
+    private var playCluster: some View {
         HStack(spacing: 10) {
             Button { preview.toggle() } label: {
-                Image(systemName: preview.playing ? "pause.circle.fill" : "play.circle.fill")
-                    .font(.system(size: 30))
+                Image(systemName: preview.playing ? "pause.fill" : "play.fill")
             }
-            .buttonStyle(.borderless)
+            .buttonStyle(.srIcon(size: 34, selected: false, tint: Theme.textPrimary))
+            .accessibilityLabel(preview.playing ? tr("השהה", "Pause") : tr("נגן", "Play"))
+            .help(preview.playing ? tr("השהה", "Pause") : tr("נגן", "Play"))
 
             Text("\(timeString(preview.time)) / \(timeString(preview.duration))")
-                .monospacedDigit()
-                .environment(\.layoutDirection, .leftToRight)
+                .font(.system(size: 13, weight: .medium).monospacedDigit())
+                .foregroundStyle(Theme.textSecondary)
+                .fixedSize()
 
             if hasCleanAudio {
-                Picker("", selection: Binding(
-                    get: { preview.useStudioAudio },
-                    set: { next in
-                        Task { await reloadPreviewPreservingTime(useStudioAudio: next) }
-                    }
-                )) {
-                    Text(tr("אולפן", "Studio")).tag(true)
-                    Text(tr("מקור", "Original")).tag(false)
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .frame(width: 145)
+                SRSegmented(
+                    selection: Binding(
+                        get: { preview.useStudioAudio },
+                        set: { next in
+                            Task { await reloadPreviewPreservingTime(useStudioAudio: next) }
+                        }
+                    ),
+                    segments: [SRSegment(true, tr("אולפן", "Studio")), SRSegment(false, tr("מקור", "Original"))],
+                    compact: true
+                )
+                .frame(width: 150)
                 .help(tr("השווה A/B בין סאונד אולפני מעובד לבין המיקרופון המקורי", "A/B compare processed Studio audio vs Original mic"))
             }
+        }
+        .ltrIsland()
+    }
 
-            Spacer()
-
+    private var trimButtons: some View {
+        HStack(spacing: 8) {
             Button(tr("התחלה כאן", "Start here")) { edit.trimStart = preview.time }
+                .buttonStyle(.sr(.secondary, size: .small))
             Button(tr("סוף כאן", "End here")) { edit.trimEnd = preview.time }
-            if let m = markIn {
+                .buttonStyle(.sr(.secondary, size: .small))
+            if let m = state.markIn {
                 Button(tr("חתוך עד כאן", "Cut to here")) {
                     addCut(m, preview.time)
-                    markIn = nil
+                    state.markIn = nil
                 }
-                .tint(.red)
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.sr(.destructive, size: .small))
             } else {
-                Button(tr("סמן חיתוך", "Mark cut")) { markIn = preview.time }
+                Button(tr("סמן חיתוך", "Mark cut")) { state.markIn = preview.time }
+                    .buttonStyle(.sr(.secondary, size: .small))
             }
             Menu(tr("אפס", "Reset")) {
                 Button(tr("רק חיתוכים ידניים", "Manual cuts only")) {
@@ -450,7 +546,7 @@ struct EditorView: View {
                     edit.cuts = []
                     edit.trimStart = 0
                     edit.trimEnd = nil
-                    markIn = nil
+                    state.markIn = nil
                 }
             }
             .fixedSize()
@@ -472,8 +568,11 @@ struct EditorView: View {
 
         return VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
-                Image(systemName: "sparkles").foregroundStyle(.orange)
-                Text(tr("עורך ואנימטור AI", "AI Editor & Animator")).font(.headline)
+                Image(systemName: "sparkles").foregroundStyle(Theme.accent)
+                Text(tr("עורך ואנימטור AI", "AI Editor & Animator"))
+                    .font(Theme.Typo.heading)
+                    .foregroundStyle(Theme.textPrimary)
+                    .lineLimit(1)
 
                 Spacer()
 
@@ -495,66 +594,64 @@ struct EditorView: View {
                     }
                     Divider()
                     Button {
-                        showAIAuth = true
+                        state.showAIAuth = true
                     } label: {
                         Label(tr("נהל חיבורים והתחברות...", "Manage connections & sign in..."), systemImage: "person.badge.key")
                     }
                 } label: {
                     HStack(spacing: 6) {
-                        Circle()
-                            .fill(st.authenticated ? Color.green : (st.installed ? Color.orange : Color.gray))
-                            .frame(width: 8, height: 8)
+                        SRStatusDot(tone: st.authenticated ? .success : (st.installed ? .warning : .neutral), size: 7)
                         Image(systemName: p.icon)
                             .font(.caption)
                         Text(p.displayName)
                             .font(.caption.weight(.semibold))
                         Image(systemName: "chevron.down")
                             .font(.system(size: 9))
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(Theme.textSecondary)
                     }
                     .padding(.horizontal, 10)
                     .padding(.vertical, 5)
-                    .background(.white.opacity(0.09), in: Capsule())
-                    .overlay(Capsule().stroke(.white.opacity(0.12)))
+                    .srChip(isOn: false)
                 }
                 .menuStyle(.borderlessButton)
                 .fixedSize()
+                .accessibilityLabel(tr("בחר כלי AI", "Choose AI tool"))
 
                 Button {
-                    showAIAuth = true
+                    state.showAIAuth = true
                 } label: {
-                    Image(systemName: "gearshape.fill")
-                        .font(.caption)
-                        .padding(6)
-                        .background(.white.opacity(0.08), in: Circle())
+                    Image(systemName: "gearshape")
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.srIcon(size: 26, circle: false))
                 .help(tr("חיבורי AI (\(aiAuth.connectedCount)/4 מחוברים)", "AI Connections (\(aiAuth.connectedCount)/4 connected)"))
+                .accessibilityLabel(tr("חיבורי AI", "AI Connections"))
             }
 
             HStack {
                 TextField(
                     tr("למשל: תמחק את החלק על המחיר, תוריד גמגומים, תקצר את הפתיחה",
                        "e.g. remove the part about pricing, drop the stumbles, tighten the intro"),
-                    text: $aiInstruction,
+                    text: $state.aiInstruction,
                     axis: .vertical
                 )
-                .textFieldStyle(.roundedBorder)
+                .srField()
                 .lineLimit(1...3)
                 .onSubmit(runAIEdit)
+                .accessibilityLabel(tr("הוראה ל-AI", "AI instruction"))
 
                 Button(tr("בצע", "Apply"), action: runAIEdit)
-                    .buttonStyle(.borderedProminent)
-                    .disabled(engine.running || segments.isEmpty || aiInstruction.trimmingCharacters(in: .whitespaces).isEmpty)
+                    .buttonStyle(.sr(.primary, size: .small))
+                    .disabled(engine.running || segments.isEmpty || state.aiInstruction.trimmingCharacters(in: .whitespaces).isEmpty)
             }
             .disabled(engine.running || segments.isEmpty)
 
-            HStack(spacing: 10) {
+            HStack(spacing: 8) {
                 Button {
                     saveAndRun("ai_edit", provider: p, args: ["--auto"])
                 } label: {
                     Label(tr("נקה גמגומים וטייקים", "Clean Stumbles & Retakes"), systemImage: "wand.and.stars")
                 }
+                .buttonStyle(.sr(.secondary, size: .small))
                 .disabled(engine.running || segments.isEmpty)
 
                 Button {
@@ -562,59 +659,63 @@ struct EditorView: View {
                 } label: {
                     Label(tr("הצע אנימציות למצגת", "Auto Presentation Animations"), systemImage: "sparkles.rectangle.stack")
                 }
+                .buttonStyle(.sr(.secondary, size: .small))
                 .disabled(engine.running || segments.isEmpty)
 
+                Spacer(minLength: 0)
+            }
+
+            HStack(spacing: 10) {
                 Toggle(tr("פקודות קוליות (קלוד מחק)", "Voice commands (Claude delete)"), isOn: $edit.voiceCommands)
                     .toggleStyle(.checkbox)
+                    .lineLimit(1)
 
-                Spacer()
+                Spacer(minLength: 8)
 
                 if engine.running {
                     Button(tr("עצור", "Stop")) { engine.cancel() }
-                        .buttonStyle(.bordered)
-                        .tint(.red)
+                        .buttonStyle(.sr(.destructive, size: .small))
                 } else if segments.isEmpty {
-                    Text(tr("צריך תמלול קודם", "Needs a transcript first"))
-                        .font(.caption)
-                        .foregroundStyle(.orange)
+                    SRBadge(tr("צריך תמלול קודם", "Needs a transcript first"), icon: "exclamationmark.circle", tone: .warning)
                 }
             }
             .font(.callout)
         }
-        .padding(12)
-        .background(.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
-        .overlay(RoundedRectangle(cornerRadius: 12).stroke(.orange.opacity(0.18)))
+        .srCard(padding: Theme.Space.md, radius: Theme.Radius.xl, style: .flat, stroke: Theme.hairlineStrong)
+        .srAnimated(engine.running)
     }
 
     private func runAIEdit() {
-        let text = aiInstruction.trimmingCharacters(in: .whitespacesAndNewlines)
+        let text = state.aiInstruction.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, !segments.isEmpty, !engine.running else { return }
         saveAndRun("ai_edit", provider: activeProvider, args: ["--instruction", text])
-        aiInstruction = ""
+        state.aiInstruction = ""
     }
 
     // MARK: - תמלול
 
     private var transcriptPanel: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text(tr("תמלול", "Transcript")).font(.headline)
-                Spacer()
+        VStack(alignment: .leading, spacing: 0) {
+            SRPanelHeader(tr("תמלול", "Transcript"), icon: "text.bubble") {
                 Text(tr("\(segments.count) קטעים", "\(segments.count) segments"))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .font(Theme.Typo.caption)
+                    .foregroundStyle(Theme.textSecondary)
             }
             Text(tr("לחץ על זמן כדי לקפוץ. מספריים מוחקים קטע. אפשר לתקן טקסט והכתוביות יתעדכנו.",
                     "Click a time to jump. Scissors cut a segment. Edit text and captions update."))
-                .font(.caption2)
-                .foregroundStyle(.secondary)
+                .font(Theme.Typo.caption)
+                .foregroundStyle(Theme.textTertiary)
+                .padding(.horizontal, Theme.Space.md)
+                .padding(.vertical, Theme.Space.sm)
 
             if segments.isEmpty {
-                ContentUnavailableView(
-                    tr("אין עדיין תמלול", "No transcript yet"),
-                    systemImage: "text.bubble",
-                    description: Text(tr("לחץ תמלל בחלונית הפעולות", "Click Transcribe in Actions"))
+                Spacer(minLength: 0)
+                SREmptyState(
+                    icon: "text.bubble",
+                    title: tr("אין עדיין תמלול", "No transcript yet"),
+                    message: tr("לחץ תמלל בחלונית הפעולות", "Click Transcribe in Actions")
                 )
+                Spacer(minLength: 0)
             } else {
                 ScrollViewReader { proxy in
                     List {
@@ -623,15 +724,16 @@ struct EditorView: View {
                         }
                     }
                     .listStyle(.plain)
+                    .scrollContentBackground(.hidden)
                     .onChange(of: currentIndex) { _, idx in
                         if preview.playing, let idx {
-                            withAnimation { proxy.scrollTo(idx, anchor: .center) }
+                            withAnimation(Theme.Motion.spring) { proxy.scrollTo(idx, anchor: .center) }
                         }
                     }
                 }
             }
         }
-        .padding(12)
+        .overlay(alignment: .leading) { SRDivider(vertical: true) }
     }
 
     private func row(_ i: Int) -> some View {
@@ -643,6 +745,7 @@ struct EditorView: View {
                 .buttonStyle(.borderless)
                 .font(.caption.monospacedDigit())
                 .foregroundStyle(.secondary)
+                .ltrIsland()
             TextField("", text: Binding(
                 get: { i < segments.count ? segments[i].text : "" },
                 set: { v in
@@ -653,11 +756,16 @@ struct EditorView: View {
                 .textFieldStyle(.plain)
                 .strikethrough(cut != nil)
                 .foregroundStyle(cut != nil ? .secondary : .primary)
+                .accessibilityLabel(tr("טקסט הקטע", "Segment text"))
+                // The transcript is in the clip's spoken language, whatever language the UI is in.
+                .environment(\.layoutDirection, L.direction(for: edit.lang))
+                .frame(maxWidth: .infinity, alignment: .leading)
             if let c = cut, let src = c.source {
                 Text(cutSourceDisplayName(src))
                     .font(.system(size: 9))
+                    .foregroundStyle(Theme.warning)
                     .padding(.horizontal, 4)
-                    .background(.orange.opacity(0.25), in: Capsule())
+                    .background(Theme.warning.opacity(0.18), in: Capsule())
                     .help(c.reason ?? "")
             }
             Button { toggleCut(s) } label: {
@@ -665,9 +773,10 @@ struct EditorView: View {
             }
             .buttonStyle(.borderless)
             .help(cut != nil ? tr("החזר את הקטע", "Restore segment") : tr("מחק את הקטע", "Cut segment"))
+            .accessibilityLabel(cut != nil ? tr("החזר את הקטע", "Restore segment") : tr("מחק את הקטע", "Cut segment"))
         }
         .padding(.vertical, 3)
-        .listRowBackground(active ? Color.accentColor.opacity(0.2) : Color.clear)
+        .listRowBackground(active ? Theme.accentSoft : Color.clear)
     }
 
     private func cutFor(_ s: Segment) -> Cut? {
@@ -699,8 +808,10 @@ struct EditorView: View {
     // MARK: - Inspector
 
     private var inspector: some View {
+        VStack(spacing: 0) {
+        SRPanelHeader(tr("מאפיינים", "Inspector"), icon: "slider.horizontal.3")
         ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: Theme.Space.md) {
                 templateAndStageCard
                 socialClipsCard
                 animationsCard
@@ -711,9 +822,12 @@ struct EditorView: View {
                 actionsCard
                 statusAndLogCard
                 readyVideoCard
+                readyAudioCard
             }
-            .padding(14)
+            .padding(Theme.Space.md)
         }
+        }
+        .overlay(alignment: .leading) { SRDivider(vertical: true) }
     }
 
     // MARK: Social & Story Clips (3+3) Card
@@ -728,17 +842,17 @@ struct EditorView: View {
                 clipCountBadge(
                     title: tr("רשתות", "Social"),
                     count: "\(socialCount)/3",
-                    color: .yellow
+                    color: Theme.warning
                 )
                 clipCountBadge(
                     title: tr("סטורי", "Stories"),
                     count: "\(storyCount)/3",
-                    color: .pink
+                    color: Theme.accent
                 )
                 clipCountBadge(
                     title: tr("מוכנים", "Rendered"),
                     count: "\(renderedCount)/6",
-                    color: .green
+                    color: Theme.success
                 )
             }
 
@@ -748,7 +862,7 @@ struct EditorView: View {
                         let hasFile = session.resolvedClipURL(clip) != nil
                         HStack(spacing: 6) {
                             Circle()
-                                .fill(clip.kind == "story" ? Color.pink : Color.yellow)
+                                .fill(clip.kind == "story" ? Theme.accent : Theme.warning)
                                 .frame(width: 6, height: 6)
                             Text(clip.title.isEmpty ? clip.id : clip.title)
                                 .font(.caption2)
@@ -760,7 +874,7 @@ struct EditorView: View {
                             if hasFile {
                                 Image(systemName: "checkmark.circle.fill")
                                     .font(.caption2)
-                                    .foregroundStyle(.green)
+                                    .foregroundStyle(Theme.success)
                             }
                         }
                     }
@@ -772,7 +886,7 @@ struct EditorView: View {
                     }
                 }
                 .padding(8)
-                .background(.black.opacity(0.22), in: RoundedRectangle(cornerRadius: 8))
+                .background(Theme.well, in: RoundedRectangle(cornerRadius: 8))
             }
 
             HStack(spacing: 6) {
@@ -781,8 +895,10 @@ struct EditorView: View {
                 } label: {
                     Label(tr("בחר 3+3 קליפים", "Pick 3+3 Clips"), systemImage: "film.stack")
                         .frame(maxWidth: .infinity)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(.sr(.secondary, size: .small))
                 .controlSize(.small)
                 .disabled(engine.running || segments.isEmpty)
 
@@ -791,20 +907,21 @@ struct EditorView: View {
                 } label: {
                     Label(tr("ייצא 6 קליפים", "Render All 6"), systemImage: "square.and.arrow.up")
                         .frame(maxWidth: .infinity)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(.sr(.secondary, size: .small))
                 .controlSize(.small)
                 .disabled(engine.running || edit.clips.isEmpty)
             }
 
             Button {
-                showMagicStudio = true
+                state.showMagicStudio = true
             } label: {
                 Label(tr("פתח אולפן קסם AI", "Open Magic Studio"), systemImage: "sparkles.tv.fill")
                     .frame(maxWidth: .infinity)
             }
-            .buttonStyle(.borderedProminent)
-            .tint(.purple)
+            .buttonStyle(.sr(.primary, size: .small))
             .controlSize(.small)
         }
     }
@@ -817,11 +934,13 @@ struct EditorView: View {
             Text(title)
                 .font(.system(size: 10))
                 .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
         }
         .frame(maxWidth: .infinity)
         .padding(.vertical, 6)
         .background(color.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
-        .overlay(RoundedRectangle(cornerRadius: 8).stroke(color.opacity(0.25), lineWidth: 1))
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(color.opacity(0.25), lineWidth: 0.5))
     }
 
     // MARK: Template & Stage Card
@@ -834,23 +953,23 @@ struct EditorView: View {
                     .foregroundStyle(.secondary)
                 Spacer()
                 Button {
-                    newPresetName = ""
-                    showSavePreset.toggle()
+                    state.newPresetName = ""
+                    state.showSavePreset.toggle()
                 } label: {
                     Label(tr("שמור כתבנית", "Save Preset"), systemImage: "plus.rectangle.on.folder")
                         .font(.caption)
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(.sr(.secondary, size: .small))
                 .controlSize(.mini)
             }
 
-            if showSavePreset {
+            if state.showSavePreset {
                 HStack(spacing: 6) {
-                    TextField(tr("שם התבנית...", "Preset name..."), text: $newPresetName)
-                        .textFieldStyle(.roundedBorder)
+                    TextField(tr("שם התבנית...", "Preset name..."), text: $state.newPresetName)
+                        .srField()
                         .onSubmit(saveCurrentPreset)
                     Button(tr("שמור", "Save"), action: saveCurrentPreset)
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(.sr(.primary, size: .small))
                         .controlSize(.small)
                 }
             }
@@ -874,12 +993,12 @@ struct EditorView: View {
                         .frame(maxWidth: .infinity, minHeight: 46)
                         .padding(.horizontal, 4)
                         .background(
-                            active ? Color.accentColor.opacity(0.32) : Color.white.opacity(0.06),
+                            active ? Theme.accent.opacity(0.28) : Theme.well,
                             in: RoundedRectangle(cornerRadius: 8)
                         )
                         .overlay(
                             RoundedRectangle(cornerRadius: 8)
-                                .stroke(active ? Color.accentColor : Color.clear, lineWidth: 1)
+                                .stroke(active ? Theme.accent : Color.clear, lineWidth: 1)
                         )
                     }
                     .buttonStyle(.plain)
@@ -911,11 +1030,12 @@ struct EditorView: View {
                                     .fill(LinearGradient(colors: theme.colors, startPoint: .topLeading, endPoint: .bottomTrailing))
                                     .frame(width: 26, height: 26)
                                     .overlay(
-                                        Circle().stroke(selected ? Color.white : Color.white.opacity(0.25), lineWidth: selected ? 2.5 : 1)
+                                        Circle().stroke(selected ? Theme.accent : Theme.hairlineStrong, lineWidth: selected ? 2.5 : 1)
                                     )
                                 Text(theme.label)
                                     .font(.system(size: 9, weight: selected ? .bold : .regular))
-                                    .foregroundStyle(selected ? .white : .secondary)
+                                    .foregroundStyle(selected ? Theme.textPrimary : Theme.textSecondary)
+                                    .lineLimit(1)
                             }
                         }
                         .buttonStyle(.plain)
@@ -955,10 +1075,14 @@ struct EditorView: View {
                 HStack {
                     Text(tr("מיקום", "Position")).font(.caption)
                     Spacer()
-                    posButton("arrow.down.left", 0.14, 0.78)
-                    posButton("arrow.down", 0.5, 0.78)
-                    posButton("arrow.down.right", 0.86, 0.78)
-                    posButton("arrow.up.right", 0.86, 0.22)
+                    // Screen positions are physical (left/right of the video frame), not UI-direction relative.
+                    HStack(spacing: 4) {
+                        posButton("arrow.down.left", 0.14, 0.78, tr("שמאל למטה", "Bottom left"))
+                        posButton("arrow.down", 0.5, 0.78, tr("אמצע למטה", "Bottom center"))
+                        posButton("arrow.down.right", 0.86, 0.78, tr("ימין למטה", "Bottom right"))
+                        posButton("arrow.up.right", 0.86, 0.22, tr("ימין למעלה", "Top right"))
+                    }
+                    .ltrIsland()
                 }
             }
 
@@ -974,6 +1098,7 @@ struct EditorView: View {
                 .pickerStyle(.segmented)
                 .labelsHidden()
                 .frame(width: 150)
+                .accessibilityLabel(tr("קצב פריימים (FPS)", "Export FPS"))
             }
 
             Toggle(tr("כלול סאונד מערכת (מהמסך)", "Include system audio"), isOn: $edit.includeSystemAudio)
@@ -982,7 +1107,7 @@ struct EditorView: View {
     }
 
     private func saveCurrentPreset() {
-        let trimmed = newPresetName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = state.newPresetName.trimmingCharacters(in: .whitespacesAndNewlines)
         let title = trimmed.isEmpty ? tr("תבנית אישית", "Custom Preset") : trimmed
         let preset = TemplatePreset(
             id: "custom-\(UUID().uuidString)",
@@ -1002,8 +1127,8 @@ struct EditorView: View {
         )
         customPresets.append(preset)
         TemplatePreset.saveCustom(customPresets)
-        showSavePreset = false
-        newPresetName = ""
+        state.showSavePreset = false
+        state.newPresetName = ""
     }
 
     private func deleteCustomPreset(_ preset: TemplatePreset) {
@@ -1016,7 +1141,7 @@ struct EditorView: View {
     private var animationsCard: some View {
         card(tr("אנימציות למצגת", "Presentation Animations")) {
             HStack {
-                Text(tr("הוסף בזמן הנוכחי (\(timeString(preview.time)))", "Add at Playhead (\(timeString(preview.time)))"))
+                Text(tr("הוסף בזמן הנוכחי (\(L.ltr(timeString(preview.time))))", "Add at Playhead (\(timeString(preview.time)))"))
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                 Spacer()
@@ -1026,7 +1151,7 @@ struct EditorView: View {
                     Label(tr("הצע עם AI", "AI Suggest"), systemImage: "sparkles")
                         .font(.caption2)
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(.sr(.secondary, size: .small))
                 .controlSize(.mini)
                 .disabled(engine.running || segments.isEmpty)
             }
@@ -1067,7 +1192,7 @@ struct EditorView: View {
             .frame(maxWidth: .infinity)
             .padding(.vertical, 6)
             .padding(.horizontal, 6)
-            .background(.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 7))
+            .background(Theme.surfaceHover, in: RoundedRectangle(cornerRadius: 7))
         }
         .buttonStyle(.plain)
     }
@@ -1128,7 +1253,7 @@ struct EditorView: View {
         )
         edit.animations.append(item)
         edit.animations.sort { $0.start < $1.start }
-        expandedAnimationID = item.id
+        state.expandedAnimationID = item.id
     }
 
     private func bindingForAnimation(_ id: String) -> Binding<OverlayAnimation>? {
@@ -1145,7 +1270,7 @@ struct EditorView: View {
 
     private func animationItemRow(_ binding: Binding<OverlayAnimation>) -> some View {
         let anim = binding.wrappedValue
-        let isExpanded = expandedAnimationID == anim.id
+        let isExpanded = state.expandedAnimationID == anim.id
         let accentColor = Color(hex: anim.accent)
 
         return VStack(alignment: .leading, spacing: 8) {
@@ -1157,13 +1282,13 @@ struct EditorView: View {
                 Button(timeString(anim.start)) {
                     preview.seek(anim.start)
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(.sr(.secondary, size: .small))
                 .controlSize(.mini)
                 .font(.caption2.monospacedDigit())
 
                 Button {
                     withAnimation(.easeInOut(duration: 0.15)) {
-                        expandedAnimationID = isExpanded ? nil : anim.id
+                        state.expandedAnimationID = isExpanded ? nil : anim.id
                     }
                 } label: {
                     VStack(alignment: .leading, spacing: 1) {
@@ -1184,12 +1309,13 @@ struct EditorView: View {
                         .font(.system(size: 9, weight: .bold))
                         .padding(.horizontal, 5)
                         .padding(.vertical, 2)
-                        .background(.purple.opacity(0.3), in: Capsule())
+                        .foregroundStyle(Theme.accent)
+                        .background(Theme.accentSoft, in: Capsule())
                 }
 
                 Button {
                     withAnimation(.easeInOut(duration: 0.15)) {
-                        expandedAnimationID = isExpanded ? nil : anim.id
+                        state.expandedAnimationID = isExpanded ? nil : anim.id
                     }
                 } label: {
                     Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
@@ -1197,22 +1323,25 @@ struct EditorView: View {
                         .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(isExpanded ? tr("כווץ", "Collapse") : tr("הרחב", "Expand"))
 
                 Button {
                     edit.animations.removeAll { $0.id == anim.id }
-                    if expandedAnimationID == anim.id { expandedAnimationID = nil }
+                    if state.expandedAnimationID == anim.id { state.expandedAnimationID = nil }
                 } label: {
                     Image(systemName: "trash")
                         .font(.caption2)
-                        .foregroundStyle(.red.opacity(0.85))
+                        .foregroundStyle(Theme.danger)
                 }
                 .buttonStyle(.plain)
+                .help(tr("מחק אנימציה", "Delete animation"))
+                .accessibilityLabel(tr("מחק אנימציה", "Delete animation"))
             }
 
             if isExpanded {
                 VStack(alignment: .leading, spacing: 6) {
                     TextField(tr("כותרת", "Title"), text: binding.title)
-                        .textFieldStyle(.roundedBorder)
+                        .srField()
                         .font(.caption)
 
                     if anim.type != "zoom" && anim.type != "emoji_pop" {
@@ -1223,7 +1352,7 @@ struct EditorView: View {
                                 set: { binding.wrappedValue.subtitle = $0.isEmpty ? nil : $0 }
                             )
                         )
-                        .textFieldStyle(.roundedBorder)
+                        .srField()
                         .font(.caption)
                     }
 
@@ -1232,7 +1361,7 @@ struct EditorView: View {
                         Slider(value: binding.duration, in: 1.0...12.0, step: 0.5)
                         Text("\(String(format: "%.1f", anim.duration))s")
                             .font(.caption2.monospacedDigit())
-                            .frame(width: 34, alignment: .trailing)
+                            .frame(minWidth: 34, alignment: .trailing)
                     }
 
                     if anim.type == "zoom" {
@@ -1241,7 +1370,7 @@ struct EditorView: View {
                             Slider(value: binding.zoomScale, in: 1.05...1.60, step: 0.05)
                             Text("\(String(format: "%.2fx", anim.zoomScale))")
                                 .font(.caption2.monospacedDigit())
-                                .frame(width: 38, alignment: .trailing)
+                                .frame(minWidth: 38, alignment: .trailing)
                         }
                         HStack {
                             Text(tr("מוקד X/Y", "Focus X/Y")).font(.caption2).foregroundStyle(.secondary)
@@ -1260,6 +1389,8 @@ struct EditorView: View {
                             }
                             .pickerStyle(.segmented)
                             .labelsHidden()
+                            .ltrIsland()
+                            .accessibilityLabel(tr("מיקום", "Position"))
                         }
 
                         HStack(spacing: 6) {
@@ -1276,6 +1407,7 @@ struct EditorView: View {
                                         )
                                 }
                                 .buttonStyle(.plain)
+                                .accessibilityLabel(tr("צבע \(hex)", "Color \(hex)"))
                             }
                         }
                     }
@@ -1284,7 +1416,7 @@ struct EditorView: View {
             }
         }
         .padding(8)
-        .background(.black.opacity(0.24), in: RoundedRectangle(cornerRadius: 8))
+        .background(Theme.well, in: RoundedRectangle(cornerRadius: 8))
     }
 
     // MARK: Background Card (Upgraded)
@@ -1312,7 +1444,7 @@ struct EditorView: View {
                         .padding(.vertical, 6)
                         .padding(.horizontal, 6)
                         .background(
-                            active ? Color.accentColor.opacity(0.32) : Color.white.opacity(0.06),
+                            active ? Theme.accent.opacity(0.28) : Theme.well,
                             in: RoundedRectangle(cornerRadius: 7)
                         )
                     }
@@ -1344,7 +1476,7 @@ struct EditorView: View {
                                 }
                                 .padding(.horizontal, 7)
                                 .padding(.vertical, 4)
-                                .background(selected ? Color.white.opacity(0.16) : Color.white.opacity(0.05), in: Capsule())
+                                .background(selected ? Theme.surfacePressed : Theme.well, in: Capsule())
                             }
                             .buttonStyle(.plain)
                         }
@@ -1366,6 +1498,8 @@ struct EditorView: View {
                             Image(systemName: "xmark.circle")
                         }
                         .buttonStyle(.borderless)
+                        .help(tr("הסר", "Remove"))
+                        .accessibilityLabel(tr("הסר תמונת רקע", "Remove background image"))
                     }
                 }
             }
@@ -1393,6 +1527,8 @@ struct EditorView: View {
                 if edit.logo != nil {
                     Button { edit.logo = nil } label: { Image(systemName: "xmark.circle") }
                         .buttonStyle(.borderless)
+                        .help(tr("הסר", "Remove"))
+                        .accessibilityLabel(tr("הסר לוגו", "Remove logo"))
                 }
             }
 
@@ -1401,6 +1537,7 @@ struct EditorView: View {
                     Text("↖").tag("tl"); Text("↗").tag("tr"); Text("↙").tag("bl"); Text("↘").tag("br")
                 }
                 .pickerStyle(.segmented)
+                .ltrIsland()
                 Text(tr("גודל לוגו", "Logo size")).font(.caption)
                 Slider(value: $edit.logoSize, in: 0.05...0.3)
                 Text(tr("שקיפות", "Opacity")).font(.caption)
@@ -1416,7 +1553,7 @@ struct EditorView: View {
                     Label(
                         edit.intro == nil
                             ? tr("בחר סרטון פתיח (Intro)", "Choose Intro Video")
-                            : tr("פתיח: ", "Intro: ") + URL(fileURLWithPath: edit.intro!).lastPathComponent,
+                            : tr("פתיח: ", "Intro: ") + L.ltr(URL(fileURLWithPath: edit.intro!).lastPathComponent),
                         systemImage: "film.stack"
                     )
                 }
@@ -1424,6 +1561,8 @@ struct EditorView: View {
                 if edit.intro != nil {
                     Button { edit.intro = nil } label: { Image(systemName: "xmark.circle") }
                         .buttonStyle(.borderless)
+                        .help(tr("הסר", "Remove"))
+                        .accessibilityLabel(tr("הסר פתיח", "Remove intro"))
                 }
             }
 
@@ -1434,7 +1573,7 @@ struct EditorView: View {
                     Label(
                         edit.outro == nil
                             ? tr("בחר סרטון סיום (Outro)", "Choose Outro Video")
-                            : tr("סיום: ", "Outro: ") + URL(fileURLWithPath: edit.outro!).lastPathComponent,
+                            : tr("סיום: ", "Outro: ") + L.ltr(URL(fileURLWithPath: edit.outro!).lastPathComponent),
                         systemImage: "film.stack"
                     )
                 }
@@ -1442,6 +1581,8 @@ struct EditorView: View {
                 if edit.outro != nil {
                     Button { edit.outro = nil } label: { Image(systemName: "xmark.circle") }
                         .buttonStyle(.borderless)
+                        .help(tr("הסר", "Remove"))
+                        .accessibilityLabel(tr("הסר סיום", "Remove outro"))
                 }
             }
         }
@@ -1495,7 +1636,7 @@ struct EditorView: View {
                 )
                 .frame(maxWidth: .infinity)
             }
-            .buttonStyle(.borderedProminent)
+            .buttonStyle(.sr(.primary, size: .small))
             .controlSize(.large)
             .disabled(engine.running)
 
@@ -1525,15 +1666,14 @@ struct EditorView: View {
                     Spacer()
                     if engine.running {
                         Button(tr("עצור", "Stop")) { engine.cancel() }
-                            .buttonStyle(.bordered)
-                            .tint(.red)
+                            .buttonStyle(.sr(.destructive, size: .small))
                             .controlSize(.mini)
                     }
-                    Button(showLog ? tr("הסתר", "Hide") : tr("לוג", "Log")) { showLog.toggle() }
+                    Button(state.showLog ? tr("הסתר", "Hide") : tr("לוג", "Log")) { state.showLog.toggle() }
                         .buttonStyle(.borderless)
                         .font(.caption)
                 }
-                if showLog || !engine.lastOK {
+                if state.showLog || !engine.lastOK {
                     ScrollView {
                         Text(engine.log.suffix(80).joined(separator: "\n"))
                             .font(.system(size: 10, design: .monospaced))
@@ -1559,8 +1699,7 @@ struct EditorView: View {
                     Label(tr("פתח סרטון", "Open video"), systemImage: "play.rectangle.fill")
                         .frame(maxWidth: .infinity)
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(.green)
+                .buttonStyle(.sr(.primary, size: .small))
 
                 Button(tr("הצג בפיינדר", "Show in Finder")) {
                     NSWorkspace.shared.activateFileViewerSelecting([session.file("final.mp4")])
@@ -1569,12 +1708,30 @@ struct EditorView: View {
         }
     }
 
+    @ViewBuilder
+    private var readyAudioCard: some View {
+        if session.has("podcast.mp3") && !engine.running {
+            card(tr("פודקאסט MP3 מוכן", "Podcast MP3 ready")) {
+                HStack(spacing: Theme.Space.sm) {
+                    Image(systemName: "waveform").foregroundStyle(Theme.accent)
+                    Text("podcast.mp3").font(Theme.Typo.bodyMedium).lineLimit(1)
+                    Spacer(minLength: 0)
+                    ShareButton(url: session.file("podcast.mp3"))
+                    Button(tr("הצג בפיינדר", "Reveal")) { ShareActions.reveal(session.file("podcast.mp3")) }
+                        .buttonStyle(.sr(.secondary, size: .small))
+                }
+            }
+        }
+    }
+
     // MARK: - Helpers
 
-    private func posButton(_ icon: String, _ x: Double, _ y: Double) -> some View {
+    private func posButton(_ icon: String, _ x: Double, _ y: Double, _ label: String) -> some View {
         Button { edit.camX = x; edit.camY = y } label: { Image(systemName: icon) }
-            .buttonStyle(.bordered)
+            .buttonStyle(.sr(.secondary, size: .small))
             .controlSize(.small)
+            .help(label)
+            .accessibilityLabel(label)
     }
 
     private func pickFile(_ types: [UTType]) -> String? {
@@ -1585,13 +1742,7 @@ struct EditorView: View {
     }
 
     private func card<C: View>(_ title: String, @ViewBuilder _ content: () -> C) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(title).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-            content()
-        }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 12))
+        SRCard(title) { content() }
     }
 }
 
@@ -1645,8 +1796,8 @@ struct StageMonitorView: View {
             let size = fit(stageAspect, in: geo.size)
             stageContent(size)
                 .frame(width: size.width, height: size.height)
-                .clipShape(RoundedRectangle(cornerRadius: 12))
-                .overlay(RoundedRectangle(cornerRadius: 12).stroke(.white.opacity(0.1)))
+                .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.lg, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: Theme.Radius.lg, style: .continuous).strokeBorder(Theme.hairlineStrong, lineWidth: 0.5))
                 .frame(width: geo.size.width, height: geo.size.height)
         }
         .environment(\.layoutDirection, .leftToRight)
@@ -1749,7 +1900,7 @@ struct StageMonitorView: View {
             .animation(.easeInOut(duration: 0.25), value: zoom?.scale ?? 1.0)
 
             ForEach(activeVisualAnimations) { anim in
-                AnimationOverlayPreview(animation: anim, stageSize: size, scale: scale)
+                AnimationOverlayPreview(animation: anim, stageSize: size, scale: scale, lang: edit.lang)
                     .allowsHitTesting(false)
             }
 
@@ -1758,7 +1909,7 @@ struct StageMonitorView: View {
             }
 
             if edit.captions, let text = currentCaption {
-                CaptionPreview(text: text, style: edit.captionStyle, scale: scale)
+                CaptionPreview(text: text, style: edit.captionStyle, scale: scale, lang: edit.lang)
                     .frame(width: size.width * 0.9)
                     .position(x: size.width / 2, y: size.height * (effectiveLayout == "split" ? 0.86 : 0.88))
                     .allowsHitTesting(false)
@@ -1800,12 +1951,16 @@ struct AnimationOverlayPreview: View {
     let animation: OverlayAnimation
     let stageSize: CGSize
     let scale: CGFloat
+    /// Spoken language of the clip ("he" / "en"): decides the direction of the banner content,
+    /// independent of the UI language. The banner's screen position stays physical (left/right).
+    var lang: String = "he"
 
     var body: some View {
         let accent = Color(hex: animation.accent)
         let pad = 28 * scale
 
         contentView(accent: accent)
+            .environment(\.layoutDirection, L.direction(for: lang))
             .frame(maxWidth: stageSize.width * 0.65, alignment: alignmentForPosition)
             .padding(pad)
             .frame(width: stageSize.width, height: stageSize.height, alignment: alignmentForPosition)
@@ -1848,7 +2003,7 @@ struct AnimationOverlayPreview: View {
 
         case "chapter":
             VStack(alignment: .leading, spacing: 4 * scale) {
-                Text(tr("פרק", "CHAPTER"))
+                Text(lang == "en" ? "CHAPTER" : "פרק")
                     .font(.system(size: 16 * scale, weight: .heavy))
                     .padding(.horizontal, 10 * scale)
                     .padding(.vertical, 3 * scale)
@@ -1910,11 +2065,13 @@ struct CaptionPreview: View {
     let text: String
     let style: String
     let scale: CGFloat
+    var lang: String = "he"
 
     var body: some View {
         let t = Text(text)
             .font(.system(size: 56 * scale, weight: .heavy))
             .multilineTextAlignment(.center)
+            .environment(\.layoutDirection, L.direction(for: lang))
         switch style {
         case "graffiti":
             t.foregroundStyle(.black)
@@ -1951,12 +2108,14 @@ struct TimelineBar: View {
             let w = g.size.width
             let x: (Double) -> CGFloat = { t in duration > 0 ? CGFloat(t / duration) * w : 0 }
             ZStack(alignment: .leading) {
-                RoundedRectangle(cornerRadius: 6).fill(Color.white.opacity(0.08))
+                RoundedRectangle(cornerRadius: Theme.Radius.sm, style: .continuous).fill(Theme.well)
+                    .overlay(RoundedRectangle(cornerRadius: Theme.Radius.sm, style: .continuous).strokeBorder(Theme.hairline, lineWidth: 0.5))
 
                 ForEach(Array(segments.enumerated()), id: \.offset) { _, s in
-                    RoundedRectangle(cornerRadius: 2)
-                        .fill(Color.accentColor.opacity(0.38))
-                        .frame(width: max(1, x(s.end) - x(s.start)), height: 16)
+                    RoundedRectangle(cornerRadius: 3, style: .continuous)
+                        .fill(Theme.accent.opacity(0.45))
+                        .overlay(RoundedRectangle(cornerRadius: 3, style: .continuous).strokeBorder(Theme.accent.opacity(0.6), lineWidth: 0.5))
+                        .frame(width: max(1, x(s.end) - x(s.start)), height: 18)
                         .offset(x: x(s.start))
                 }
 
@@ -1969,7 +2128,7 @@ struct TimelineBar: View {
                     let isAI = (c.source ?? "").hasPrefix("claude") || (c.source ?? "").hasPrefix("ai")
                     if c.accepted {
                         Rectangle()
-                            .fill((isAI ? Color.orange : Color.red).opacity(0.55))
+                            .fill((isAI ? Theme.warning : Theme.danger).opacity(0.55))
                             .frame(width: max(2, x(c.end) - x(c.start)))
                             .offset(x: x(c.start))
                     } else {
@@ -1980,11 +2139,11 @@ struct TimelineBar: View {
                     }
                 }
 
-                // תגי אנימציות למצגת בצבע סגול/טורקיז
+                // תגי אנימציות למצגת (זום בכחול-מידע, השאר בצבע הדגש)
                 ForEach(edit.animations) { anim in
                     let animW = max(6, x(anim.end) - x(anim.start))
                     Capsule()
-                        .fill(anim.type == "zoom" ? Color.cyan.opacity(0.85) : Color.purple.opacity(0.88))
+                        .fill(anim.type == "zoom" ? Theme.info.opacity(0.85) : Theme.accent.opacity(0.88))
                         .frame(width: animW, height: 6)
                         .offset(x: x(anim.start), y: 15)
                         .help("\(OverlayAnimation.typeLabel(anim.type)): \(anim.title)")
@@ -1994,15 +2153,21 @@ struct TimelineBar: View {
                 ForEach(Array(markers.enumerated()), id: \.offset) { _, m in
                     Image(systemName: m.type == "cut_prev" ? "scissors" : "bookmark.fill")
                         .font(.system(size: 9))
-                        .foregroundStyle(.yellow)
+                        .foregroundStyle(Theme.warning)
                         .offset(x: x(m.time) - 5, y: -15)
                 }
 
                 if let m = markIn {
-                    Rectangle().fill(.yellow).frame(width: 2).offset(x: x(m))
+                    Rectangle().fill(Theme.warning).frame(width: 2).offset(x: x(m))
                 }
 
-                Rectangle().fill(.white).frame(width: 2).offset(x: x(time))
+                ZStack(alignment: .top) {
+                    Rectangle().fill(.white).frame(width: 1.5)
+                    Circle().fill(.white).frame(width: 9, height: 9).offset(y: -4)
+                }
+                .frame(width: 9)
+                .shadow(color: .black.opacity(0.5), radius: 2)
+                .offset(x: x(time) - 4.5)
             }
             .contentShape(Rectangle())
             .gesture(DragGesture(minimumDistance: 0).onChanged { v in

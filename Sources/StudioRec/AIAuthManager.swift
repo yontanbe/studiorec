@@ -368,6 +368,8 @@ final class AIAuthManager: ObservableObject {
         )
     }
 
+    /// Runs a short status command. Always returns: a child that hangs is killed (SIGTERM, then SIGKILL),
+    /// output is capped, and a daemon that inherits the pipe cannot stall the caller.
     nonisolated static func runCLI(
         binary: String,
         arguments: [String],
@@ -384,22 +386,31 @@ final class AIAuthManager: ObservableObject {
         proc.standardOutput = outPipe
         proc.standardError = errPipe
 
-        let sem = DispatchSemaphore(value: 0)
-        proc.terminationHandler = { _ in sem.signal() }
+        let exited = DispatchSemaphore(value: 0)
+        proc.terminationHandler = { _ in exited.signal() }
 
         // Drain both pipes concurrently so a chatty child can never block on a full pipe buffer.
         let drain = DispatchGroup()
         let outBox = PipeDataBox()
         let errBox = PipeDataBox()
-        drain.enter()
-        DispatchQueue.global(qos: .utility).async {
-            outBox.value = outPipe.fileHandleForReading.readDataToEndOfFile()
-            drain.leave()
-        }
-        drain.enter()
-        DispatchQueue.global(qos: .utility).async {
-            errBox.value = errPipe.fileHandleForReading.readDataToEndOfFile()
-            drain.leave()
+        for (pipe, box) in [(outPipe, outBox), (errPipe, errBox)] {
+            drain.enter()
+            DispatchQueue.global(qos: .utility).async {
+                // POSIX read returns as soon as any bytes arrive (FileHandle.read(upToCount:) waits for the full count).
+                let fd = pipe.fileHandleForReading.fileDescriptor
+                var buffer = [UInt8](repeating: 0, count: 65_536)
+                while true {
+                    let count = read(fd, &buffer, buffer.count)
+                    if count > 0 {
+                        box.append(Data(buffer[0..<count]))
+                    } else if count < 0, errno == EINTR {
+                        continue
+                    } else {
+                        break
+                    }
+                }
+                drain.leave()
+            }
         }
 
         do {
@@ -410,22 +421,37 @@ final class AIAuthManager: ObservableObject {
             return (-1, "", error.localizedDescription)
         }
 
-        let waitResult = sem.wait(timeout: .now() + timeout)
-        if waitResult == .timedOut {
+        if exited.wait(timeout: .now() + timeout) == .timedOut {
             if proc.isRunning { proc.terminate() }
-            _ = drain.wait(timeout: .now() + 2)
+            if exited.wait(timeout: .now() + 1) == .timedOut, proc.isRunning {
+                kill(proc.processIdentifier, SIGKILL)
+                _ = exited.wait(timeout: .now() + 1)
+            }
+            _ = drain.wait(timeout: .now() + 1)
             return (-2, "", "Timed out")
         }
-        drain.wait()
-        let outStr = String(data: outBox.value, encoding: .utf8) ?? ""
-        let errStr = String(data: errBox.value, encoding: .utf8) ?? ""
-        return (proc.terminationStatus, outStr, errStr)
+        _ = drain.wait(timeout: .now() + 2)
+        return (proc.terminationStatus, outBox.string, errBox.string)
     }
 }
 
-/// Mutable holder used to hand pipe output back from a background drain thread (written once, read after `drain.wait()`).
+/// Collects pipe output from a background thread; capped so a runaway child cannot grow memory.
 private final class PipeDataBox: @unchecked Sendable {
-    var value = Data()
+    private static let limit = 512 * 1024
+    private let lock = NSLock()
+    private var value = Data()
+
+    func append(_ chunk: Data) {
+        lock.lock()
+        defer { lock.unlock() }
+        if value.count < Self.limit { value.append(chunk.prefix(Self.limit - value.count)) }
+    }
+
+    var string: String {
+        lock.lock()
+        defer { lock.unlock() }
+        return String(decoding: value, as: UTF8.self)
+    }
 }
 
 // MARK: - Local Models & Mastering Stack Check
@@ -659,15 +685,14 @@ struct StudioSettingsView: View {
     var body: some View {
         HStack(spacing: 0) {
             navigationRail
-            Rectangle()
-                .fill(Color.white.opacity(0.08))
-                .frame(width: 1)
+            SRDivider(vertical: true)
             detailPane
         }
         .frame(minWidth: 780, idealWidth: 850, minHeight: 540, idealHeight: 600)
-        .background(Color(red: 0.055, green: 0.058, blue: 0.075))
-        .foregroundStyle(.white)
-        .environment(\.layoutDirection, isEn ? .leftToRight : .rightToLeft)
+        .background(Theme.canvas)
+        .foregroundStyle(Theme.textPrimary)
+        .tint(Theme.accent)
+        .uiLanguage()
         .preferredColorScheme(.dark)
         .onAppear {
             if !isSheet {
@@ -688,19 +713,19 @@ struct StudioSettingsView: View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 10) {
                 ZStack {
-                    RoundedRectangle(cornerRadius: 10)
-                        .fill(Color.red.opacity(0.18))
-                        .frame(width: 34, height: 34)
+                    RoundedRectangle(cornerRadius: Theme.Radius.sm, style: .continuous)
+                        .fill(Theme.record.opacity(0.14))
+                        .frame(width: 30, height: 30)
                     Image(systemName: "record.circle.fill")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(.red)
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(Theme.record)
                 }
                 VStack(alignment: .leading, spacing: 1) {
                     Text("StudioRec")
-                        .font(.headline.weight(.bold))
+                        .font(Theme.Typo.heading)
                     Text(t("הגדרות וחשבונות", "Settings & Accounts"))
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
+                        .font(Theme.Typo.caption)
+                        .foregroundStyle(Theme.textSecondary)
                 }
             }
             .padding(.horizontal, 6)
@@ -716,13 +741,11 @@ struct StudioSettingsView: View {
 
             // Active Summary Footer in Rail
             VStack(alignment: .leading, spacing: 8) {
-                Divider().overlay(Color.white.opacity(0.08))
+                SRDivider()
 
                 HStack(spacing: 8) {
                     let selectedStatus = aiAuth.status(for: aiAuth.selectedProvider)
-                    Circle()
-                        .fill(selectedStatus.authenticated ? Color.green : (selectedStatus.installed ? Color.orange : Color.gray))
-                        .frame(width: 7, height: 7)
+                    SRStatusDot(tone: selectedStatus.authenticated ? .success : (selectedStatus.installed ? .warning : .neutral), size: 7)
                     VStack(alignment: .leading, spacing: 1) {
                         Text(t("ספק פעיל", "Active Provider"))
                             .font(.system(size: 10))
@@ -744,58 +767,45 @@ struct StudioSettingsView: View {
             }
             .padding(.horizontal, 6)
         }
-        .padding(14)
+        .padding(Theme.Space.md + 2)
         .frame(width: 222)
         .frame(maxHeight: .infinity)
-        .background(Color(red: 0.08, green: 0.084, blue: 0.106))
+        .background(Theme.canvasDeep)
     }
 
     private func railItem(_ tab: StudioSettingsTab) -> some View {
         let active = selectedTab == tab
         return Button {
-            withAnimation(.easeInOut(duration: 0.14)) {
+            withAnimation(Theme.Motion.snappy) {
                 selectedTab = tab
             }
         } label: {
             HStack(spacing: 9) {
                 Image(systemName: tab.icon)
                     .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(active ? tab.accentColor : .secondary)
+                    .foregroundStyle(active ? Theme.textPrimary : Theme.textSecondary)
                     .frame(width: 20)
 
                 Text(tab.title(isEnglish: isEn))
                     .font(.system(size: 13, weight: active ? .semibold : .medium))
-                    .foregroundStyle(active ? .white : .white.opacity(0.75))
+                    .foregroundStyle(active ? Theme.textPrimary : Theme.textSecondary)
                     .lineLimit(1)
 
                 Spacer(minLength: 4)
 
                 if tab == .providers {
-                    Text("\(aiAuth.connectedCount)/4")
-                        .font(.system(size: 10, weight: .bold, design: .monospaced))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(
-                            (aiAuth.connectedCount > 0 ? Color.green : Color.orange).opacity(0.18),
-                            in: Capsule()
-                        )
-                        .foregroundStyle(aiAuth.connectedCount > 0 ? Color.green : Color.orange)
+                    SRBadge("\(aiAuth.connectedCount)/4", tone: aiAuth.connectedCount > 0 ? .success : .warning)
                 } else if tab == .captions {
-                    Circle()
-                        .fill(modelInfo.readyModelsCount == 2 ? Color.green : (modelInfo.readyModelsCount > 0 ? Color.orange : Color.gray.opacity(0.5)))
-                        .frame(width: 6, height: 6)
+                    SRStatusDot(tone: modelInfo.readyModelsCount == 2 ? .success : (modelInfo.readyModelsCount > 0 ? .warning : .neutral), size: 6)
                 }
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 8)
             .frame(maxWidth: .infinity, alignment: .leading)
+            .srHoverHighlight(radius: Theme.Radius.sm, active: false)
             .background(
-                RoundedRectangle(cornerRadius: 9)
-                    .fill(active ? Color.white.opacity(0.10) : Color.clear)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 9)
-                    .stroke(active ? Color.white.opacity(0.12) : Color.clear, lineWidth: 1)
+                RoundedRectangle(cornerRadius: Theme.Radius.sm, style: .continuous)
+                    .fill(active ? Theme.surfacePressed : Color.clear)
             )
             .contentShape(Rectangle())
         }
@@ -807,7 +817,7 @@ struct StudioSettingsView: View {
     private var detailPane: some View {
         VStack(spacing: 0) {
             detailHeader
-            Divider().overlay(Color.white.opacity(0.08))
+            SRDivider()
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
@@ -822,29 +832,31 @@ struct StudioSettingsView: View {
                         generalTabContent
                     }
                 }
-                .padding(22)
+                .padding(Theme.Space.xl)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Theme.canvas)
     }
 
     private var detailHeader: some View {
         HStack(alignment: .center, spacing: 12) {
             ZStack {
-                RoundedRectangle(cornerRadius: 10)
-                    .fill(selectedTab.accentColor.opacity(0.15))
-                    .frame(width: 36, height: 36)
+                RoundedRectangle(cornerRadius: Theme.Radius.sm, style: .continuous)
+                    .fill(Theme.surface)
+                    .overlay(RoundedRectangle(cornerRadius: Theme.Radius.sm, style: .continuous).strokeBorder(Theme.hairline, lineWidth: 0.5))
+                    .frame(width: 32, height: 32)
                 Image(systemName: selectedTab.icon)
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(selectedTab.accentColor)
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(Theme.textSecondary)
             }
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(selectedTab.title(isEnglish: isEn))
-                    .font(.title3.weight(.bold))
+                    .font(Theme.Typo.title)
                 Text(selectedTab.subtitle(isEnglish: isEn))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .font(Theme.Typo.caption)
+                    .foregroundStyle(Theme.textSecondary)
             }
 
             Spacer()
@@ -865,7 +877,7 @@ struct StudioSettingsView: View {
                         Text(t("רענן הכל", "Refresh All"))
                     }
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(.sr(.secondary, size: .small))
                 .controlSize(.small)
                 .disabled(aiAuth.checking)
             } else if selectedTab == .audio || selectedTab == .captions {
@@ -881,7 +893,7 @@ struct StudioSettingsView: View {
                         Text(t("בדוק סביבה", "Re-check"))
                     }
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(.sr(.secondary, size: .small))
                 .controlSize(.small)
                 .disabled(checkingModels)
             }
@@ -890,14 +902,13 @@ struct StudioSettingsView: View {
                 Button(t("סגור", "Done")) {
                     dismiss()
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.sr(.primary, size: .small))
                 .controlSize(.small)
                 .keyboardShortcut(.defaultAction)
             }
         }
-        .padding(.horizontal, 22)
-        .padding(.vertical, 16)
-        .background(Color.white.opacity(0.02))
+        .padding(.horizontal, Theme.Space.xl)
+        .padding(.vertical, Theme.Space.md + 2)
     }
 
     // MARK: - Tab 1: AI Providers (T3 Code Style)
@@ -905,36 +916,23 @@ struct StudioSettingsView: View {
     private var providersTabContent: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 12) {
-                Image(systemName: "person.badge.shield.checkmark.fill")
+                Image(systemName: "person.badge.shield.checkmark")
                     .font(.system(size: 18))
-                    .foregroundStyle(.green)
+                    .foregroundStyle(Theme.success)
 
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(t("משתמש בחשבונות המנוי האישיים שלך (ללא מפתחות API בתשלום)",
-                           "Uses your own CLI subscriptions (no API keys required)"))
-                        .font(.callout.weight(.semibold))
                     Text(t("התחבר דרך ה-CLI המקומי של כל ספק. בחר ספק ברירת מחדל לעריכת AI, במאי וקליפים.",
                            "Authenticate through each provider's local CLI. Pick a default provider for AI editing, Director & Clips."))
-                        .font(.caption)
+                        .font(.callout)
                         .foregroundStyle(.secondary)
                 }
 
                 Spacer()
 
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(aiAuth.connectedCount > 0 ? Color.green : Color.orange)
-                        .frame(width: 8, height: 8)
-                    Text(t("\(aiAuth.connectedCount)/4 מחוברים", "\(aiAuth.connectedCount)/4 connected"))
-                        .font(.caption.weight(.semibold))
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(.white.opacity(0.06), in: Capsule())
+                SRBadge(t("\(aiAuth.connectedCount)/4 מחוברים", "\(aiAuth.connectedCount)/4 connected"),
+                        tone: aiAuth.connectedCount > 0 ? .success : .warning)
             }
-            .padding(14)
-            .background(Color.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 12))
-            .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.white.opacity(0.08), lineWidth: 1))
+            .srCard(padding: Theme.Space.md + 2)
 
             VStack(spacing: 10) {
                 ForEach(AIProviderKind.allCases) { provider in
@@ -957,18 +955,18 @@ struct StudioSettingsView: View {
         let st = aiAuth.status(for: provider)
         let isDefault = aiAuth.selectedProvider == provider
         let accent = brandAccent(for: provider)
-        let statusColor: Color = st.authenticated ? .green : (st.installed ? .orange : .gray)
+        let statusTone: SRTone = st.authenticated ? .success : (st.installed ? .warning : .neutral)
         let isTesting = testingProvider == provider
 
         return VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .top, spacing: 12) {
                 ZStack {
-                    RoundedRectangle(cornerRadius: 11)
-                        .fill(accent.opacity(0.16))
-                        .frame(width: 42, height: 42)
-                    RoundedRectangle(cornerRadius: 11)
-                        .stroke(accent.opacity(0.35), lineWidth: 1)
-                        .frame(width: 42, height: 42)
+                    RoundedRectangle(cornerRadius: Theme.Radius.md, style: .continuous)
+                        .fill(accent.opacity(0.14))
+                        .frame(width: 40, height: 40)
+                    RoundedRectangle(cornerRadius: Theme.Radius.md, style: .continuous)
+                        .strokeBorder(accent.opacity(0.35), lineWidth: 0.5)
+                        .frame(width: 40, height: 40)
                     Image(systemName: provider.icon)
                         .font(.system(size: 18, weight: .semibold))
                         .foregroundStyle(accent)
@@ -977,26 +975,18 @@ struct StudioSettingsView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 8) {
                         Text(provider.displayName)
-                            .font(.headline)
+                            .font(Theme.Typo.heading)
 
                         Text(provider.cliName)
                             .font(.system(size: 10, weight: .medium, design: .monospaced))
                             .padding(.horizontal, 7)
                             .padding(.vertical, 2)
-                            .background(.white.opacity(0.08), in: Capsule())
-                            .foregroundStyle(.secondary)
+                            .background(Theme.well, in: Capsule())
+                            .foregroundStyle(Theme.textSecondary)
 
-                        HStack(spacing: 5) {
-                            Circle()
-                                .fill(statusColor)
-                                .frame(width: 7, height: 7)
-                            Text(providerStatusBadge(st))
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(statusColor)
-                        }
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(statusColor.opacity(0.14), in: Capsule())
+                        SRBadge(providerStatusBadge(st),
+                                icon: st.authenticated ? "checkmark" : (st.installed ? "exclamationmark" : "minus"),
+                                tone: statusTone)
                     }
 
                     Text(st.detail)
@@ -1032,14 +1022,7 @@ struct StudioSettingsView: View {
                     }
                     .padding(.horizontal, 10)
                     .padding(.vertical, 5)
-                    .background(
-                        isDefault ? accent.opacity(0.22) : Color.white.opacity(0.06),
-                        in: Capsule()
-                    )
-                    .overlay(
-                        Capsule().stroke(isDefault ? accent.opacity(0.7) : Color.white.opacity(0.12), lineWidth: 1)
-                    )
-                    .foregroundStyle(isDefault ? accent : .secondary)
+                    .srChip(isOn: isDefault, radius: 20)
                 }
                 .buttonStyle(.plain)
             }
@@ -1058,9 +1041,7 @@ struct StudioSettingsView: View {
                     )
                     .font(.caption.weight(.semibold))
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(st.authenticated ? .secondary : accent)
-                .controlSize(.small)
+                .buttonStyle(.sr(st.authenticated ? .secondary : .primary, size: .small))
 
                 Button {
                     Task {
@@ -1080,7 +1061,7 @@ struct StudioSettingsView: View {
                             .font(.caption.weight(.semibold))
                     }
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(.sr(.secondary, size: .small))
                 .controlSize(.small)
                 .disabled(isTesting || aiAuth.checking)
 
@@ -1096,27 +1077,21 @@ struct StudioSettingsView: View {
                 HStack(spacing: 6) {
                     Image(systemName: result.ok ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
                         .font(.caption)
-                        .foregroundStyle(result.ok ? .green : .orange)
+                        .foregroundStyle(result.ok ? Theme.success : Theme.warning)
                     Text(result.message)
                         .font(.caption)
-                        .foregroundStyle(result.ok ? Color.green : Color.orange)
+                        .foregroundStyle(result.ok ? Theme.success : Theme.warning)
                         .lineLimit(2)
                     Spacer()
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 6)
-                .background((result.ok ? Color.green : Color.orange).opacity(0.11), in: RoundedRectangle(cornerRadius: 8))
+                .background((result.ok ? Theme.success : Theme.warning).opacity(0.11), in: RoundedRectangle(cornerRadius: Theme.Radius.sm, style: .continuous))
             }
         }
-        .padding(14)
-        .background(
-            RoundedRectangle(cornerRadius: 13)
-                .fill(isDefault ? Color.white.opacity(0.07) : Color.white.opacity(0.035))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 13)
-                .stroke(isDefault ? accent.opacity(0.55) : Color.white.opacity(0.08), lineWidth: 1)
-        )
+        .srCard(padding: Theme.Space.md + 2, style: isDefault ? .raised : .flat,
+                stroke: isDefault ? Theme.accent.opacity(0.65) : nil)
+        .srAnimated(isDefault)
     }
 
     private func providerStatusBadge(_ st: AIAuthManager.ProviderStatus) -> String {
@@ -1230,8 +1205,7 @@ struct StudioSettingsView: View {
                     } label: {
                         Label(t("פתח Voice Isolation", "Open Voice Isolation"), systemImage: "person.wave.2.fill")
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(Color(red: 0.26, green: 0.80, blue: 0.62))
+                    .buttonStyle(.sr(.primary, size: .small))
                     .controlSize(.small)
                 }
             }
@@ -1407,7 +1381,7 @@ struct StudioSettingsView: View {
                     } label: {
                         Label(t("פתח בפיינדר", "Open in Finder"), systemImage: "arrow.up.forward.app")
                     }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(.sr(.secondary, size: .small))
                     .controlSize(.small)
                 }
             }
@@ -1451,17 +1425,15 @@ struct StudioSettingsView: View {
         VStack(alignment: .leading, spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
-                    .font(.headline)
+                    .font(Theme.Typo.heading)
                 Text(subtitle)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .font(Theme.Typo.caption)
+                    .foregroundStyle(Theme.textSecondary)
             }
             content()
         }
-        .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.white.opacity(0.035), in: RoundedRectangle(cornerRadius: 13))
-        .overlay(RoundedRectangle(cornerRadius: 13).stroke(Color.white.opacity(0.08), lineWidth: 1))
+        .srCard(padding: Theme.Space.lg)
     }
 
     private func stackRow(name: String, detail: String, ok: Bool, optionalWhenMissing: Bool = false) -> some View {

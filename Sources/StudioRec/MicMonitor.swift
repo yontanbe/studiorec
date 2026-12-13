@@ -63,9 +63,12 @@ final class MicMonitor: NSObject, ObservableObject {
     func pushExternalLevel(db: Float) {
         if ownedByRecorder, !running { running = true }
         let db = db.isFinite ? db : -60
-        peakDB = db
         let normalized = max(0, min(1, (db + 55) / 55))
-        level = level * 0.55 + normalized * 0.45
+        let smoothed = level * 0.55 + normalized * 0.45
+        // Every change re-renders every view that observes the meter (the whole record screen), 30 times a second.
+        // Sub-pixel changes in the bar and sub-decibel jitter in the readout are not worth a render.
+        if abs(smoothed - level) >= 0.012 || smoothed == 0 && level != 0 { level = smoothed }
+        if abs(db - peakDB) >= 1 { peakDB = db }
     }
 
     func suspendForRecording(deviceID: String) async {
@@ -104,6 +107,9 @@ final class MicrophoneCapture: NSObject, AVCaptureAudioDataOutputSampleBufferDel
     private var hasRecordedAudio = false
     private var failure: Error?
     private var lastMeterTime: UInt64 = 0
+    private var runtimeObserver: NSObjectProtocol?
+    private static let mediaServicesWereReset = -11819   // AVErrorMediaServicesWereReset
+    private let queue: DispatchQueue
     let deviceName: String
 
     init(deviceID: String, queue: DispatchQueue, url: URL? = nil, timeline: CaptureTimeline? = nil,
@@ -112,6 +118,7 @@ final class MicrophoneCapture: NSObject, AVCaptureAudioDataOutputSampleBufferDel
             throw captureError(tr("לא נמצא מיקרופון", "No microphone found"))
         }
         deviceName = device.localizedName
+        self.queue = queue
         self.timeline = timeline
         recordingURL = url
         self.meter = meter
@@ -135,6 +142,24 @@ final class MicrophoneCapture: NSObject, AVCaptureAudioDataOutputSampleBufferDel
             AVLinearPCMIsNonInterleaved: false
         ]
         output.setSampleBufferDelegate(self, queue: queue)
+        if url != nil {
+            // A device that disappears mid-recording is reported once, when the recording is finalised.
+            runtimeObserver = NotificationCenter.default.addObserver(
+                forName: .AVCaptureSessionRuntimeError, object: session, queue: nil
+            ) { [weak self] note in
+                let error = note.userInfo?[AVCaptureSessionErrorKey] as? Error
+                guard let self else { return }
+                self.queue.async {
+                    // The capture daemon restarting is recoverable: keep recording on the same session.
+                    if (error as NSError?)?.code == Self.mediaServicesWereReset, !self.session.isRunning {
+                        self.session.startRunning()
+                        if self.session.isRunning { return }
+                    }
+                    guard self.failure == nil else { return }
+                    self.failure = error ?? captureError(tr("המיקרופון נותק", "The microphone stopped unexpectedly"))
+                }
+            }
+        }
         if let url {
             file = try AVAudioFile(forWriting: url, settings: [
                 AVFormatIDKey: kAudioFormatLinearPCM,
@@ -146,6 +171,10 @@ final class MicrophoneCapture: NSObject, AVCaptureAudioDataOutputSampleBufferDel
                 AVLinearPCMIsNonInterleaved: false
             ])
         }
+    }
+
+    deinit {
+        if let runtimeObserver { NotificationCenter.default.removeObserver(runtimeObserver) }
     }
 
     func start() throws {
@@ -242,7 +271,7 @@ final class MicrophoneCapture: NSObject, AVCaptureAudioDataOutputSampleBufferDel
 
     private func publishLevel(_ db: Float) {
         let now = DispatchTime.now().uptimeNanoseconds
-        guard now - lastMeterTime >= 33_000_000, levelSlot.wait(timeout: .now()) == .success else { return }
+        guard now - lastMeterTime >= 50_000_000, levelSlot.wait(timeout: .now()) == .success else { return }
         lastMeterTime = now
         DispatchQueue.main.async { [meter, levelSlot] in
             meter(db)

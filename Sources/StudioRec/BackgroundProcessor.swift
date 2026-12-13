@@ -15,35 +15,170 @@ final class CameraBackgroundCompositor {
         return CIContext(options: options)
     }()
 
-    private let segmentation: VNGeneratePersonSegmentationRequest = {
-        let request = VNGeneratePersonSegmentationRequest()
-        request.qualityLevel = .balanced
-        request.outputPixelFormat = kCVPixelFormatType_OneComponent8
-        return request
-    }()
+    enum Quality { case live, offline }
+
+    let quality: Quality
+    private let segmentation: VNGeneratePersonSegmentationRequest
     private var cachedPath: String?
     private var cachedImage: CIImage?
+
+    // Temporal mask smoothing state (raw mask space, 8-bit).
+    private var smoothed: [UInt8] = []
+    private var smoothedSize = (w: 0, h: 0)
+    private var lastMask: CIImage?
+    private var frameIndex = 0
+    /// Exponential moving average of composite() wall time, seconds. Drives the live performance guard.
+    private(set) var averageSeconds: Double = 0
+    /// Live path only: when frames cost more than the budget, drop to a cheaper pipeline.
+    private(set) var lowCost = false
+    static let liveBudgetSeconds = 0.026
+    /// Test hook: when set, used instead of Vision's person mask (raw mask space).
+    var maskOverride: CIImage?
+
+    init(quality: Quality = .live) {
+        self.quality = quality
+        let request = VNGeneratePersonSegmentationRequest()
+        request.qualityLevel = quality == .offline ? .accurate : .balanced
+        request.outputPixelFormat = kCVPixelFormatType_OneComponent8
+        segmentation = request
+    }
+
+    // MARK: Pure helpers (unit-tested)
+
+    /// Blur radius for the background, proportional to frame height so 720p...4K look identical.
+    /// `strength` 0.15...1.0 maps to ~0.9%...7.5% of the frame height (10...81 px at 1080p); at the top end
+    /// the room is unrecognisable.
+    static func blurSigma(strength: Double, frameHeight: Double) -> Double {
+        let s = strength.isFinite ? min(1, max(0.15, strength)) : 0.85
+        let h = frameHeight.isFinite && frameHeight > 0 ? frameHeight : 1080
+        let t = (s - 0.15) / 0.85
+        return h * (0.0093 + t * (0.075 - 0.0093))
+    }
+
+    struct EdgeParams: Equatable { var erodeDivisor: Double; var featherScale: Double; var gain: Double; var center: Double }
+    /// Tight: threshold above 0.5 so semi-confident areas (chair backs, shelves, held objects) drop to background.
+    static func edgeParams(_ edge: BackgroundEdge) -> EdgeParams {
+        switch edge {
+        case .tight: return EdgeParams(erodeDivisor: 540, featherScale: 0.8, gain: 3.4, center: 0.68)
+        case .normal: return EdgeParams(erodeDivisor: 720, featherScale: 1, gain: 2.0, center: 0.55)
+        case .soft: return EdgeParams(erodeDivisor: 1080, featherScale: 1.5, gain: 1.4, center: 0.45)
+        }
+    }
+
+    /// Feather (gaussian sigma, in frame pixels) applied to the upscaled person mask.
+    static func featherSigma(frameHeight: Double, maskHeight: Double) -> Double {
+        guard frameHeight > 0, maskHeight > 0 else { return 1 }
+        let upscale = frameHeight / maskHeight
+        return max(frameHeight * 0.0028, upscale * 0.42)
+    }
+
+    /// Blends `current` into `previous` in place: out = prev * keep + cur * (1 - keep).
+    static func smooth(previous: inout [UInt8], current: [UInt8], keep: Int) {
+        guard previous.count == current.count else { previous = current; return }
+        let k = max(0, min(256, keep))
+        for i in 0..<current.count {
+            previous[i] = UInt8((Int(previous[i]) * k + Int(current[i]) * (256 - k)) >> 8)
+        }
+    }
+
+    // MARK: Compositing
 
     func composite(_ frame: CIImage, pixels: CVPixelBuffer,
                    orientation: CGImagePropertyOrientation = .up,
                    maskTransform: CGAffineTransform? = nil,
                    config: BackgroundConfig) -> CIImage {
         guard config.mode != .none else { return frame }
-        let handler = VNImageRequestHandler(cvPixelBuffer: pixels, orientation: orientation, options: [:])
-        guard (try? handler.perform([segmentation])) != nil,
-              let observation = segmentation.results?.first else { return frame }
-
+        let started = CACurrentMediaTime()
+        defer {
+            let dt = CACurrentMediaTime() - started
+            averageSeconds = averageSeconds == 0 ? dt : averageSeconds * 0.9 + dt * 0.1
+            if quality == .live {
+                if averageSeconds > Self.liveBudgetSeconds * 1.15 { lowCost = true }
+                else if averageSeconds < Self.liveBudgetSeconds * 0.6 { lowCost = false }
+            }
+        }
+        frameIndex += 1
         let bounds = frame.extent
-        var mask = CIImage(cvPixelBuffer: observation.pixelBuffer)
+        guard bounds.width > 0, bounds.height > 0, bounds.width.isFinite, bounds.height.isFinite else { return frame }
+
+        // In low-cost mode run the (expensive) segmentation every other frame and reuse the last mask.
+        var rawMask: CIImage?
+        if let maskOverride {
+            rawMask = maskOverride
+        } else if lowCost, frameIndex % 2 == 0, let lastMask {
+            rawMask = lastMask
+        } else {
+            let handler = VNImageRequestHandler(cvPixelBuffer: pixels, orientation: orientation, options: [:])
+            guard (try? handler.perform([segmentation])) != nil,
+                  let observation = segmentation.results?.first else { return frame }
+            rawMask = smoothedMask(from: observation.pixelBuffer) ?? CIImage(cvPixelBuffer: observation.pixelBuffer)
+            lastMask = rawMask
+        }
+        guard var mask = rawMask, mask.extent.width > 0, mask.extent.height > 0, mask.extent.width.isFinite else { return frame }
+
+        let maskPixels = mask.extent
         let maskSize = maskTransform == nil ? bounds.size :
             CGSize(width: CVPixelBufferGetWidth(pixels), height: CVPixelBufferGetHeight(pixels))
-        mask = mask.transformed(by: CGAffineTransform(scaleX: maskSize.width / mask.extent.width,
-                                                      y: maskSize.height / mask.extent.height))
+        mask = mask.transformed(by: CGAffineTransform(scaleX: maskSize.width / maskPixels.width,
+                                                      y: maskSize.height / maskPixels.height))
         if let maskTransform { mask = mask.transformed(by: maskTransform) }
+        mask = refine(mask, bounds: bounds, edge: config.edge, maskHeight: Double(maskPixels.height) * Double(bounds.height) / Double(maskSize.height))
+
         return frame.applyingFilter("CIBlendWithMask", parameters: [
             kCIInputBackgroundImageKey: backdrop(for: frame, config: config),
             kCIInputMaskImageKey: mask
         ]).cropped(to: bounds)
+    }
+
+    /// Erode the halo, feather the edge, then re-sharpen with a gentle contrast curve so the transition is
+    /// a few soft pixels instead of a hard outline or a wide glow.
+    private func refine(_ mask: CIImage, bounds: CGRect, edge: BackgroundEdge, maskHeight: Double) -> CIImage {
+        let p = Self.edgeParams(edge)
+        let h = Double(bounds.height)
+        var out = mask.clampedToExtent()
+        if !lowCost {
+            let radius = max(1, (h / p.erodeDivisor).rounded())
+            out = out.applyingFilter("CIMorphologyMinimum", parameters: [kCIInputRadiusKey: radius])
+        }
+        let feather = Self.featherSigma(frameHeight: h, maskHeight: maskHeight) * p.featherScale
+        out = out.applyingGaussianBlur(sigma: feather)
+        let k = p.gain, bias = 0.5 - k * p.center
+        out = out.applyingFilter("CIColorMatrix", parameters: [
+            "inputRVector": CIVector(x: k, y: 0, z: 0, w: 0),
+            "inputGVector": CIVector(x: 0, y: k, z: 0, w: 0),
+            "inputBVector": CIVector(x: 0, y: 0, z: k, w: 0),
+            "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 1),
+            "inputBiasVector": CIVector(x: bias, y: bias, z: bias, w: 0)
+        ]).applyingFilter("CIColorClamp", parameters: [
+            "inputMinComponents": CIVector(x: 0, y: 0, z: 0, w: 0),
+            "inputMaxComponents": CIVector(x: 1, y: 1, z: 1, w: 1)
+        ])
+        return out.cropped(to: bounds)
+    }
+
+    /// Temporal smoothing in raw mask space; returns nil if the buffer cannot be read.
+    private func smoothedMask(from buffer: CVPixelBuffer) -> CIImage? {
+        let w = CVPixelBufferGetWidth(buffer), h = CVPixelBufferGetHeight(buffer)
+        guard w > 0, h > 0, CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else { return nil }
+        defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(buffer) else { return nil }
+        let stride = CVPixelBufferGetBytesPerRow(buffer)
+        var current = [UInt8](repeating: 0, count: w * h)
+        current.withUnsafeMutableBufferPointer { dst in
+            for y in 0..<h {
+                memcpy(dst.baseAddress! + y * w, base + y * stride, w)
+            }
+        }
+        if smoothedSize.w != w || smoothedSize.h != h || smoothed.isEmpty {
+            smoothed = current
+            smoothedSize = (w, h)
+        } else {
+            // 0.35 of the previous frame: removes edge shimmer while following motion with ~1 frame lag.
+            Self.smooth(previous: &smoothed, current: current, keep: 90)
+        }
+        let data = Data(smoothed)
+        return CIImage(bitmapData: data, bytesPerRow: w, size: CGSize(width: w, height: h),
+                       format: .L8, colorSpace: nil)
     }
 
     private func backdrop(for frame: CIImage, config: BackgroundConfig) -> CIImage {
@@ -52,9 +187,18 @@ final class CameraBackgroundCompositor {
         case .none:
             return frame
         case .blur:
-            let strength = min(1, max(0.15, config.blurStrength))
-            let sigma = 10 + 35 * (strength - 0.15) / 0.85
-            return frame.clampedToExtent().applyingGaussianBlur(sigma: sigma).cropped(to: bounds)
+            let sigma = Self.blurSigma(strength: config.blurStrength, frameHeight: Double(bounds.height))
+            // Blurring a downscaled copy is far cheaper and just as smooth at these radii.
+            let down: CGFloat = sigma >= 28 ? 0.25 : (sigma >= 12 ? 0.5 : 1)
+            // (>=28px sigma blurs a 4x-downscaled copy)
+            if down == 1 {
+                return frame.clampedToExtent().applyingGaussianBlur(sigma: sigma).cropped(to: bounds)
+            }
+            let small = frame.clampedToExtent().transformed(by: CGAffineTransform(scaleX: down, y: down))
+                .applyingGaussianBlur(sigma: sigma * Double(down))
+            return small.transformed(by: CGAffineTransform(scaleX: 1 / down, y: 1 / down))
+                .applyingFilter("CIColorControls", parameters: [kCIInputSaturationKey: 1.06])
+                .cropped(to: bounds)
         case .studioDark:
             return studioBackdrop(in: bounds, light: color(0x364657), dark: color(0x090c12))
         case .studioWarm:
@@ -77,13 +221,14 @@ final class CameraBackgroundCompositor {
 
     private func studioBackdrop(in bounds: CGRect, light: CIColor, dark: CIColor) -> CIImage {
         let radius = max(bounds.width, bounds.height)
-        return CIFilter(name: "CIRadialGradient", parameters: [
+        guard let base = CIFilter(name: "CIRadialGradient", parameters: [
             kCIInputCenterKey: CIVector(x: bounds.midX, y: bounds.minY + bounds.height * 0.66),
             "inputRadius0": radius * 0.05,
             "inputRadius1": radius * 0.76,
             "inputColor0": light,
             "inputColor1": dark
-        ])!.outputImage!
+        ])?.outputImage else { return CIImage(color: dark).cropped(to: bounds) }
+        return base
             .cropped(to: bounds)
             .applyingFilter("CIVignette", parameters: [kCIInputIntensityKey: 0.38, kCIInputRadiusKey: 1.3])
             .cropped(to: bounds)
@@ -98,12 +243,13 @@ final class CameraBackgroundCompositor {
         case "purple": colors = (0x301c59, 0x81439e)
         default: colors = (0x102747, 0x2b8298)
         }
-        return CIFilter(name: "CISmoothLinearGradient", parameters: [
+        guard let image = CIFilter(name: "CISmoothLinearGradient", parameters: [
             "inputPoint0": CIVector(x: bounds.minX, y: bounds.minY),
             "inputPoint1": CIVector(x: bounds.maxX, y: bounds.maxY),
             "inputColor0": color(colors.0),
             "inputColor1": color(colors.1)
-        ])!.outputImage!.cropped(to: bounds)
+        ])?.outputImage else { return CIImage(color: color(colors.0)).cropped(to: bounds) }
+        return image.cropped(to: bounds)
     }
 
     private func color(_ rgb: UInt32) -> CIColor {
@@ -134,7 +280,7 @@ enum BackgroundProcessor {
 
         let done = DispatchSemaphore(value: 0)
         let result = BackgroundExportResult()
-        Task.detached {
+        let worker = Task.detached {
             do {
                 try await export(input: input, output: temporary, config: config, progress: progress)
             } catch {
@@ -142,7 +288,11 @@ enum BackgroundProcessor {
             }
             done.signal()
         }
-        done.wait()
+        // Cancelling the caller must stop the export too; otherwise it keeps encoding and then replaces the output.
+        while done.wait(timeout: .now() + .milliseconds(200)) == .timedOut {
+            if Task.isCancelled { worker.cancel() }
+        }
+        if Task.isCancelled { throw CancellationError() }
         if let error = result.error { throw error }
 
         let files = FileManager.default
@@ -167,8 +317,10 @@ enum BackgroundProcessor {
         let transform = preferredTransform.concatenating(
             CGAffineTransform(translationX: -oriented.minX, y: -oriented.minY)
         )
-        let width = Int(oriented.width)
-        let height = Int(oriented.height)
+        // H.264 needs positive, even dimensions.
+        let width = Int(oriented.width) & ~1
+        let height = Int(oriented.height) & ~1
+        guard width >= 2, height >= 2 else { throw captureError("The camera track has no visible area") }
         let bounds = CGRect(x: 0, y: 0, width: width, height: height)
 
         let reader = try AVAssetReader(asset: asset)
@@ -189,6 +341,8 @@ enum BackgroundProcessor {
         guard writer.canAdd(video) else { throw captureError("Cannot encode the camera track") }
         writer.add(video)
         guard reader.startReading(), writer.startWriting() else {
+            reader.cancelReading()
+            if writer.status == .writing { writer.cancelWriting() }
             throw reader.error ?? writer.error ?? captureError("Could not start the background export")
         }
 
@@ -218,10 +372,12 @@ enum BackgroundProcessor {
         writer.startSession(atSourceTime: start)
         guard let pool = adaptor.pixelBufferPool else { throw captureError("Cannot allocate camera buffers") }
 
-        let compositor = CameraBackgroundCompositor()
+        let compositor = CameraBackgroundCompositor(quality: .offline)
         let video = adaptor.assetWriterInput
         var next: CMSampleBuffer? = first
+        var lastPercent = -1
         while let sample = next {
+            try Task.checkCancellation()
             while !video.isReadyForMoreMediaData {
                 guard writer.status == .writing else {
                     throw writer.error ?? captureError("The background export writer stopped")
@@ -242,7 +398,15 @@ enum BackgroundProcessor {
                 return adaptor.append(destination, withPresentationTime: pts)
             }
             guard appended else { throw writer.error ?? captureError("Could not write a camera frame") }
-            if duration > 0 { progress(min(1, max(0, (pts - start).seconds / duration))) }
+            if duration > 0 {
+                // One callback per percent: the receiver hops to the main actor for each.
+                let fraction = min(1, max(0, (pts - start).seconds / duration))
+                let percent = fraction.isFinite ? Int(fraction * 100) : 0
+                if percent != lastPercent {
+                    lastPercent = percent
+                    progress(fraction)
+                }
+            }
             next = source.copyNextSampleBuffer()
         }
         if let error = reader.error { throw error }

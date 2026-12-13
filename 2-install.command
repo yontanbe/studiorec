@@ -1,3 +1,3 @@
-#!/bin/bash
-cd "$(dirname "$0")"
-./install.sh 2>&1 | tee install.log
+#!/usr/bin/env bash
+cd "$(dirname "$0")" || exit 1
+exec bash ./StudioRec-Install.command "$@"
