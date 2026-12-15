@@ -342,6 +342,23 @@ class Audio(unittest.TestCase):
 
 @S.NEEDS_MEDIA
 class PrepareAndTranscribe(unittest.TestCase):
+    def test_prepare_repairs_a_wav_cut_short_by_a_crash(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory:
+            d = Path(directory)
+            wav = d / "mic_001.wav"
+            samples = bytes(range(1, 241)) * 600   # 1 s of 48 kHz 24-bit mono
+            header = (b"RIFF\xf8\x0f\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00" + (48000).to_bytes(4, "little")
+                      + (144000).to_bytes(4, "little") + b"\x03\x00\x18\x00data\x00\x00\x00\x00")
+            wav.write_bytes(header + samples)
+            e.prepare(d)
+            data = (d / "mic.wav").read_bytes()
+            at = data.index(b"data")
+            self.assertEqual(int.from_bytes(data[at + 4:at + 8], "little"), len(samples))
+            self.assertEqual(data[at + 8:at + 8 + len(samples)], samples)
+            e.repair_wav(d / "mic.wav")
+            self.assertEqual((d / "mic.wav").read_bytes(), data, "a healthy file must not be touched")
+
     def test_prepare_joins_parts_trims_leading_silence_and_is_idempotent(self):
         session = ROOT / "parts"
         session.mkdir()

@@ -271,7 +271,7 @@ final class MicrophoneCapture: NSObject, AVCaptureAudioDataOutputSampleBufferDel
 
     private func publishLevel(_ db: Float) {
         let now = DispatchTime.now().uptimeNanoseconds
-        guard now - lastMeterTime >= 50_000_000, levelSlot.wait(timeout: .now()) == .success else { return }
+        guard now - lastMeterTime >= 100_000_000, levelSlot.wait(timeout: .now()) == .success else { return }
         lastMeterTime = now
         DispatchQueue.main.async { [meter, levelSlot] in
             meter(db)

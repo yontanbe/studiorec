@@ -825,10 +825,8 @@ private struct LiveCameraPreviewView: View {
         GeometryReader { geo in
             ZStack {
                 Color(red: 0.06, green: 0.06, blue: 0.09)
-                if let cg = pipeline.previewImage {
-                    Image(decorative: cg, scale: 1.0)
-                        .resizable()
-                        .aspectRatio(contentMode: .fill)
+                if pipeline.hasPreview {
+                    CameraFrames(pipeline: pipeline)
                         .frame(width: geo.size.width, height: geo.size.height)
                         .clipped()
                 } else {

@@ -34,8 +34,20 @@ final class Library: ObservableObject {
             }
             .sorted { $0.url.lastPathComponent > $1.url.lastPathComponent }
         let done = Set(loaded.filter { $0.has("final.mp4") }.map(\.id))
+        adoptInterrupted(loaded)
         if loaded != sessions { sessions = loaded }
         if done != exported { exported = done }
+    }
+}
+
+extension Library {
+    /// A recording is filed into a project when it stops. One cut short by a crash or a force quit never got there
+    /// and stayed invisible although its files are intact: file it now, unless it is still being written.
+    fileprivate func adoptInterrupted(_ loaded: [RecSession]) {
+        if let recorder = AppLifecycle.recorder, recorder.isRecording || recorder.transitioning { return }
+        for session in loaded where !session.has("session.json") && session.needsPrepare {
+            ProjectStore.shared.assignNewSession(session.url)
+        }
     }
 }
 

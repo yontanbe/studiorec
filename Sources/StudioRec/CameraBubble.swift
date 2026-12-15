@@ -90,10 +90,8 @@ private struct CameraBubbleView: View {
             let shape = RoundedRectangle(cornerRadius: roundness, style: style.circle ? .circular : .continuous)
             ZStack {
                 shape.fill(.black)
-                if let frame = pipeline.previewImage {
-                    Image(decorative: frame, scale: 1)
-                        .resizable()
-                        .scaledToFill()
+                if pipeline.hasPreview {
+                    CameraFrames(pipeline: pipeline)
                         .frame(width: geometry.size.width, height: geometry.size.height)
                 }
             }

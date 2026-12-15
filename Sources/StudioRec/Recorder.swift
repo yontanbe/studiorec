@@ -538,7 +538,9 @@ final class Recorder: NSObject, ObservableObject {
     }
 
     private func tick() {
-        elapsed = currentElapsed
+        // The clock shows whole seconds: publishing it five times a second re-rendered every window for nothing.
+        let now = currentElapsed
+        if Int(now) != Int(elapsed) { elapsed = now }
         if let lastMicBuffer, DispatchTime.now().uptimeNanoseconds - lastMicBuffer > 600_000_000 {
             isCapturingMicAudio = false
             self.lastMicBuffer = nil

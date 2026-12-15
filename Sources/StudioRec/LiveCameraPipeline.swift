@@ -1,11 +1,32 @@
+import AppKit
 import AVFoundation
 import Combine
 import CoreImage
+import SwiftUI
 import Vision
 
 @MainActor
 final class LiveCameraPipeline: NSObject, ObservableObject {
-    @Published var previewImage: CGImage? = nil
+    /// Only whether there is a picture is published. The frames themselves go straight to the preview layers:
+    /// publishing 30 images a second made SwiftUI lay out the whole window for every camera frame, which kept the
+    /// main thread busy all the time, and in a long recording the Stop click never got its turn.
+    @Published private(set) var hasPreview = false
+    private(set) var previewImage: CGImage? {
+        didSet {
+            if hasPreview != (previewImage != nil) { hasPreview = previewImage != nil }
+            for view in previewViews.allObjects { view.show(previewImage) }
+        }
+    }
+    private let previewViews = NSHashTable<CameraFrameView>.weakObjects()
+
+    func attach(_ view: CameraFrameView) {
+        guard !previewViews.contains(view) else { return }
+        previewViews.add(view)
+        view.show(previewImage)
+    }
+
+    func detach(_ view: CameraFrameView) { previewViews.remove(view) }
+
     @Published var isRunning: Bool = false
     @Published var background: BackgroundConfig = BackgroundConfig() {
         didSet {
@@ -120,6 +141,55 @@ final class LiveCameraPipeline: NSObject, ObservableObject {
         }
         recording = false
         return result
+    }
+}
+
+/// Draws camera frames by swapping the contents of one layer: no SwiftUI update and no layout per frame.
+final class CameraFrameView: NSView {
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+        layerContentsRedrawPolicy = .never
+        layer?.contentsGravity = .resizeAspectFill
+        layer?.masksToBounds = true
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+    // Clicks and drags belong to the views around the picture (the bubble is moved by dragging it).
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    func show(_ image: CGImage?) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer?.contents = image
+        CATransaction.commit()
+    }
+}
+
+struct CameraFrames: NSViewRepresentable {
+    let pipeline: LiveCameraPipeline
+
+    final class Coordinator { var pipeline: LiveCameraPipeline? }
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeNSView(context: Context) -> CameraFrameView {
+        let view = CameraFrameView()
+        context.coordinator.pipeline = pipeline
+        pipeline.attach(view)
+        return view
+    }
+
+    func updateNSView(_ view: CameraFrameView, context: Context) {
+        guard context.coordinator.pipeline !== pipeline else { return }
+        context.coordinator.pipeline?.detach(view)
+        context.coordinator.pipeline = pipeline
+        pipeline.attach(view)
+    }
+
+    static func dismantleNSView(_ view: CameraFrameView, coordinator: Coordinator) {
+        coordinator.pipeline?.detach(view)
     }
 }
 

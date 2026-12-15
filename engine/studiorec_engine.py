@@ -469,12 +469,45 @@ def transcribe(s: Path, lang: str):
 
 # ---------------- הכנה ----------------
 
+def repair_wav(path: Path):
+    """A recording cut short by a crash leaves a WAV whose header says "0 bytes of audio". ffmpeg reads it anyway,
+    but Apple's player treats it as silent. Rewrite the header; the samples are copied untouched."""
+    size = path.stat().st_size
+    with open(path, "rb") as f:
+        if f.read(4) != b"RIFF":
+            return
+        f.seek(12)
+        while True:
+            head = f.read(8)
+            if len(head) < 8:
+                return
+            length = int.from_bytes(head[4:], "little")
+            if head[:4] == b"data":
+                break
+            f.seek(length + (length & 1), 1)
+        present = size - f.tell()
+    if length or present < 1000:
+        return
+    fixed = path.with_name(path.stem + ".repair.wav")
+    try:
+        ff("-i", path, "-c", "copy", fixed)
+        if fixed.stat().st_size < present:
+            raise EngineError("WAV repair lost audio")
+        fixed.replace(path)
+    finally:
+        fixed.unlink(missing_ok=True)
+    log(f"תוקן קובץ קול שנקטע: {path.name}")
+
+
 def prepare(s: Path):
     """מחבר חלקים של הקלטה עם השהיות, ובפעם הראשונה חותך את השקט בהתחלה ובסוף."""
     log("STEP הכנה")
     for kind, ext in (("screen", "mov"), ("camera", "mov"), ("mic", "wav")):
         base = s / f"{kind}.{ext}"
         parts = sorted(s.glob(f"{kind}_[0-9][0-9][0-9].{ext}"))
+        if ext == "wav":
+            for wav in [*parts, *([base] if base.exists() else [])]:
+                repair_wav(wav)
         if base.exists() or not parts:
             continue
         if len(parts) == 1:

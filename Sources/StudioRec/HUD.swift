@@ -363,7 +363,7 @@ struct RecordingHUD: View {
 
     private var recordingBadge: some View {
         HStack(spacing: 5) {
-            TimelineView(.animation(minimumInterval: 1.0 / 24, paused: recorder.isPaused || recorder.transitioning)) { context in
+            TimelineView(.animation(minimumInterval: 1.0 / 4, paused: recorder.isPaused || recorder.transitioning)) { context in
                 let pulse = 0.7 + 0.3 * cos(context.date.timeIntervalSinceReferenceDate * 4)
                 Circle()
                     .fill(recorder.isPaused ? Theme.warning : Theme.record)
