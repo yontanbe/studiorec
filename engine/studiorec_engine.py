@@ -1678,7 +1678,18 @@ def run_command(a, s: Path):
             log(f"WARNING: AI clean-up skipped ({exc}). Sign in under Settings > AI accounts to also remove stumbles and false starts.")
     if a.cmd == "ai_animate":
         ai_animate(s, edit, a.instruction, provider)
-    if a.cmd in ("ai_director", "ai_clips", "director_all"):
+    if a.cmd == "director_all":
+        # One click: a missing AI login must not stop the render. Clips fall back to evenly spread
+        # moments of real transcript, so the user still gets 3 Reels and 3 Stories.
+        try:
+            ai_director(s, edit, a.instruction, provider)
+        except EngineError as exc:
+            log(f"WARNING: AI director skipped ({exc}). Sign in under Settings > AI accounts to also remove stumbles and pick the best moments.")
+            latest = load_edit(s)
+            latest["clips"] = choose_clips([], load_segments(s), duration_of(s / "mic.wav"), latest, s)
+            save_edit(s, latest)
+            edit["clips"] = latest["clips"]
+    elif a.cmd in ("ai_director", "ai_clips"):
         ai_director(s, edit, a.instruction, provider, clips_only=a.cmd == "ai_clips")
     if a.cmd in ("render", "all", "director_all"):
         render(s, edit)

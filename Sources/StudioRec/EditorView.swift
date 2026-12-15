@@ -198,6 +198,7 @@ struct EditorView: View {
     @State private var edit = EditState()
     @State private var segments: [Segment] = []
     @State private var loaded = false
+    @StateObject private var media = TimelineMedia()
 
     @State private var customPresets: [TemplatePreset] = []
     @State private var hadCleanAudio = false
@@ -241,6 +242,7 @@ struct EditorView: View {
         .environment(\.layoutDirection, .leftToRight)
         .background(Theme.canvas)
         .tint(Theme.accent)
+        .task(id: "\(hasCleanAudio)|\(engine.running)") { await media.load(session) }
         .task {
             customPresets = TemplatePreset.loadCustom()
             var loadedEdit = EditState.load(session)
@@ -323,7 +325,10 @@ struct EditorView: View {
                     edit: edit,
                     segments: segments,
                     markers: session.markers,
-                    markIn: state.markIn
+                    markIn: state.markIn,
+                    clips: edit.clips,
+                    thumbs: media.thumbs,
+                    peaks: media.peaks
                 ) { preview.seek($0) }
             }
             .padding(.horizontal, Theme.Space.lg)
@@ -562,11 +567,34 @@ struct EditorView: View {
 
     // MARK: - 4-Provider AI Bar (כמו T3 Code)
 
+    /// The one button: removes stumbles and irrelevant parts, studio-levels the voice, burns captions,
+    /// and produces the final video plus 3 Reels and 3 Stories.
+    private var oneClickButton: some View {
+        Button {
+            if aiAuth.status(for: activeProvider).authenticated { edit.claudeAuto = true }
+            saveAndRun("director_all", useEdit: true, provider: activeProvider)
+        } label: {
+            VStack(spacing: 3) {
+                Label(tr("עשה הכל בלחיצה אחת", "Do everything in one click"), systemImage: "wand.and.stars")
+                    .font(.headline)
+                Text(tr("מוריד גמגומים וחלקים לא רלוונטיים · סאונד אולפן · כתוביות · 3 ריל + 3 סטורי",
+                        "Removes stumbles & off-topic parts · studio sound · captions · 3 Reels + 3 Stories"))
+                    .font(.caption)
+                    .opacity(0.85)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 4)
+        }
+        .buttonStyle(.sr(.primary, size: .regular))
+        .disabled(engine.running)
+    }
+
     private var aiBar: some View {
         let p = activeProvider
         let st = aiAuth.status(for: p)
 
         return VStack(alignment: .leading, spacing: 10) {
+            oneClickButton
             HStack(spacing: 8) {
                 Image(systemName: "sparkles").foregroundStyle(Theme.accent)
                 Text(tr("עורך ואנימטור AI", "AI Editor & Animator"))
@@ -1627,18 +1655,7 @@ struct EditorView: View {
 
     private var actionsCard: some View {
         card(tr("פעולות", "Actions")) {
-            Button {
-                saveAndRun("all", useEdit: true, provider: activeProvider)
-            } label: {
-                Label(
-                    tr("הכל בלחיצה: נקה, תמלל, ערוך, ייצא", "One click: clean, transcribe, edit, export"),
-                    systemImage: "wand.and.stars"
-                )
-                .frame(maxWidth: .infinity)
-            }
-            .buttonStyle(.sr(.primary, size: .small))
-            .controlSize(.large)
-            .disabled(engine.running)
+            oneClickButton
 
             HStack {
                 Button(tr("נקה סאונד", "Clean audio")) {
@@ -2103,10 +2120,22 @@ struct TimelineBar: View {
     let segments: [Segment]
     let markers: [Marker]
     let markIn: Double?
+    var clips: [SocialClip] = []
+    var thumbs: [CGImage] = []
+    var peaks: [Float] = []
     let onSeek: (Double) -> Void
 
-    private let labelW: CGFloat = 70
-    private let rowH: CGFloat = 26
+    private let labelW: CGFloat = 74
+    private let rulerH: CGFloat = 16
+    private let gap: CGFloat = 3
+    // Track heights, top to bottom: video, audio, captions, cuts, clips, animations.
+    private let rows: [CGFloat] = [34, 30, 20, 20, 20, 20]
+    private let trackBg = Color(white: 0.115)
+    private let audioGreen = Color(red: 0.30, green: 0.78, blue: 0.47)
+    private let playhead = Color(red: 0.96, green: 0.27, blue: 0.27)
+
+    private var totalH: CGFloat { rulerH + rows.reduce(0, +) + gap * CGFloat(rows.count) + 2 }
+    private func rowY(_ i: Int) -> CGFloat { rulerH + rows.prefix(i).reduce(0, +) + gap * CGFloat(i) + 1 }
 
     private func clock(_ t: Double) -> String {
         let n = Int(max(0, t).rounded())
@@ -2117,20 +2146,16 @@ struct TimelineBar: View {
         (source ?? "").hasPrefix("claude") || (source ?? "").hasPrefix("ai")
     }
 
-    private func rowLabel(_ text: String, _ icon: String) -> some View {
-        HStack(spacing: 4) {
-            Image(systemName: icon).font(.system(size: 9))
-            Text(text).font(.system(size: 10, weight: .medium))
-        }
-        .foregroundStyle(Theme.textSecondary)
-        .frame(width: labelW, height: rowH, alignment: .leading)
-    }
-
     private func legendItem(_ color: Color, _ text: String) -> some View {
         HStack(spacing: 4) {
             RoundedRectangle(cornerRadius: 2).fill(color).frame(width: 10, height: 10)
             Text(text).font(.system(size: 10)).foregroundStyle(Theme.textSecondary)
         }
+    }
+
+    private func clipLabel(_ c: SocialClip) -> String {
+        let n = c.id.split(separator: "_").last.map(String.init) ?? ""
+        return (c.kind == "story" ? tr("סטורי", "Story") : tr("ריל", "Reel")) + " " + n
     }
 
     var body: some View {
@@ -2143,60 +2168,93 @@ struct TimelineBar: View {
                 let step: Double = [1, 2, 5, 10, 15, 30, 60, 120, 300].first {
                     duration > 0 && CGFloat($0 / duration) * area >= 56
                 } ?? 300
+                let names = [tr("וידאו", "Video"), tr("סאונד", "Audio"), tr("כתוביות", "Captions"),
+                             tr("חיתוכים", "Cuts"), tr("קליפים", "Clips"), tr("אנימציות", "Anim.")]
                 ZStack(alignment: .topLeading) {
-                    RoundedRectangle(cornerRadius: Theme.Radius.sm, style: .continuous).fill(Theme.well)
+                    RoundedRectangle(cornerRadius: Theme.Radius.sm, style: .continuous).fill(Color(white: 0.07))
                         .overlay(RoundedRectangle(cornerRadius: Theme.Radius.sm, style: .continuous)
                             .strokeBorder(Theme.hairline, lineWidth: 0.5))
 
+                    // Track lanes and names
+                    ForEach(0..<rows.count, id: \.self) { i in
+                        RoundedRectangle(cornerRadius: 2).fill(trackBg)
+                            .frame(width: area, height: rows[i]).offset(x: labelW, y: rowY(i))
+                        Text(names[i]).font(.system(size: 10, weight: .medium)).foregroundStyle(Theme.textSecondary)
+                            .frame(width: labelW - 8, height: rows[i], alignment: .leading)
+                            .offset(x: 8, y: rowY(i))
+                    }
+
                     // Ruler
                     ForEach(Array(stride(from: 0.0, through: max(duration, 0), by: step)), id: \.self) { t in
-                        Rectangle().fill(Theme.hairline).frame(width: 0.5, height: 128).offset(x: x(t), y: 0)
+                        Rectangle().fill(Color.white.opacity(0.06)).frame(width: 0.5, height: totalH - rulerH).offset(x: x(t), y: rulerH)
                         Text(clock(t)).font(.system(size: 9).monospacedDigit())
-                            .foregroundStyle(Theme.textTertiary)
-                            .offset(x: x(t) + 3, y: 2)
+                            .foregroundStyle(Theme.textTertiary).offset(x: x(t) + 3, y: 2)
                     }
 
-                    // Row labels
-                    VStack(alignment: .leading, spacing: 4) {
-                        rowLabel(tr("דיבור", "Speech"), "waveform")
-                        rowLabel(tr("חיתוכים", "Cuts"), "scissors")
-                        rowLabel(tr("אנימציות", "Animations"), "sparkles")
+                    // V1: filmstrip
+                    if !thumbs.isEmpty {
+                        let tw = area / CGFloat(thumbs.count)
+                        ForEach(Array(thumbs.enumerated()), id: \.offset) { idx, img in
+                            Image(decorative: img, scale: 1)
+                                .resizable().aspectRatio(contentMode: .fill)
+                                .frame(width: tw, height: rows[0]).clipped()
+                                .offset(x: labelW + CGFloat(idx) * tw, y: rowY(0))
+                        }
+                        RoundedRectangle(cornerRadius: 2).strokeBorder(Color.white.opacity(0.18), lineWidth: 0.5)
+                            .frame(width: area, height: rows[0]).offset(x: labelW, y: rowY(0))
                     }
-                    .padding(.leading, 8)
-                    .offset(y: 18)
 
-                    // Speech row: transcript segments with their first words
+                    // A1: waveform (studio-leveled audio)
+                    Canvas { ctx, size in
+                        guard !peaks.isEmpty else { return }
+                        let mid = size.height / 2
+                        var path = Path()
+                        for (i, peak) in peaks.enumerated() {
+                            let px = CGFloat(i) / CGFloat(peaks.count) * size.width
+                            let h = max(1, CGFloat(peak) * size.height * 0.92)
+                            path.addRect(CGRect(x: px, y: mid - h / 2, width: max(0.8, size.width / CGFloat(peaks.count) - 0.2), height: h))
+                        }
+                        ctx.fill(path, with: .color(audioGreen))
+                    }
+                    .frame(width: area, height: rows[1]).offset(x: labelW, y: rowY(1))
+                    .allowsHitTesting(false)
+
+                    // Captions lane: transcript segments with their words
                     if segments.isEmpty {
-                        Text(tr("אין תמלול עדיין. לחץ \"ייצא\" והכל יקרה אוטומטית.",
-                                "No transcript yet. Press Export and everything runs automatically."))
+                        Text(tr("אין תמלול עדיין. לחץ \"עשה הכל\" והוא יתמלל לבד.", "No transcript yet. Press \"Do everything\" and it transcribes by itself."))
                             .font(.system(size: 10)).foregroundStyle(Theme.textTertiary)
-                            .offset(x: labelW + 6, y: 18 + 6)
+                            .offset(x: labelW + 6, y: rowY(2) + 3)
                     }
                     ForEach(Array(segments.enumerated()), id: \.offset) { _, sg in
                         let w = max(2, x(sg.end) - x(sg.start))
                         RoundedRectangle(cornerRadius: 3, style: .continuous)
-                            .fill(Theme.accent.opacity(0.5))
+                            .fill(Theme.accent.opacity(0.55))
                             .overlay(alignment: .leading) {
                                 if w > 44 {
                                     Text(sg.text).font(.system(size: 9)).lineLimit(1)
-                                        .foregroundStyle(.white.opacity(0.9)).padding(.horizontal, 3)
+                                        .foregroundStyle(.white.opacity(0.92)).padding(.horizontal, 3)
                                         .environment(\.layoutDirection, .rightToLeft)
                                 }
                             }
-                            .frame(width: w, height: rowH - 2)
-                            .offset(x: x(sg.start), y: 18 + 1)
+                            .frame(width: w, height: rows[2] - 2)
+                            .offset(x: x(sg.start), y: rowY(2) + 1)
                             .help(sg.text)
                             .onTapGesture { onSeek(sg.start) }
                     }
 
-                    // Cuts row: red = manual/voice, orange = AI, dashed = rejected
+                    // Cuts: red = manual/voice, orange = AI, dashed = rejected. Also shade them over audio.
                     ForEach(edit.cuts, id: \.self) { c in
                         let w = max(4, x(c.end) - x(c.start))
                         let ai = isAI(c.source)
+                        if c.accepted {
+                            Rectangle().fill((ai ? Theme.warning : Theme.danger).opacity(0.30))
+                                .frame(width: w, height: rows[0] + rows[1] + gap).offset(x: x(c.start), y: rowY(0))
+                                .allowsHitTesting(false)
+                        }
                         Group {
                             if c.accepted {
                                 RoundedRectangle(cornerRadius: 3, style: .continuous)
-                                    .fill((ai ? Theme.warning : Theme.danger).opacity(0.75))
+                                    .fill((ai ? Theme.warning : Theme.danger).opacity(0.85))
                                     .overlay {
                                         if w > 30 { Text(ai ? "AI" : tr("ידני", "Manual")).font(.system(size: 9, weight: .bold)).foregroundStyle(.black.opacity(0.8)) }
                                     }
@@ -2205,15 +2263,26 @@ struct TimelineBar: View {
                                     .stroke(Color.gray.opacity(0.7), style: StrokeStyle(lineWidth: 1, dash: [3, 2]))
                             }
                         }
-                        .frame(width: w, height: rowH - 2)
-                        .offset(x: x(c.start), y: 18 + rowH + 4 + 1)
+                        .frame(width: w, height: rows[3] - 2).offset(x: x(c.start), y: rowY(3) + 1)
                         .help(c.accepted ? tr("נחתך", "Cut") : tr("חיתוך שנדחה", "Rejected cut"))
                         .onTapGesture { onSeek(c.start) }
                     }
                     ForEach(Array(markers.enumerated()), id: \.offset) { _, m in
                         Image(systemName: m.type == "cut_prev" ? "scissors" : "bookmark.fill")
                             .font(.system(size: 9)).foregroundStyle(Theme.warning)
-                            .offset(x: x(m.time) - 5, y: 18 + rowH + 4 + 7)
+                            .offset(x: x(m.time) - 5, y: rowY(3) + 5)
+                    }
+
+                    // Clips row: 3 Reels (purple) + 3 Stories (pink)
+                    ForEach(clips) { c in
+                        let w = max(8, x(c.end) - x(c.start))
+                        RoundedRectangle(cornerRadius: 3, style: .continuous)
+                            .fill(c.kind == "story" ? Color(red: 0.93, green: 0.35, blue: 0.62) : Color(red: 0.60, green: 0.40, blue: 0.95))
+                            .overlay { if w > 40 { Text(clipLabel(c)).font(.system(size: 9, weight: .semibold)).lineLimit(1).foregroundStyle(.white) } }
+                            .frame(width: w, height: rows[4] - 2).offset(x: x(c.start), y: rowY(4) + 1)
+                            .opacity(0.9)
+                            .help("\(clipLabel(c)): \(c.title)")
+                            .onTapGesture { onSeek(c.start) }
                     }
 
                     // Animations row
@@ -2225,31 +2294,30 @@ struct TimelineBar: View {
                                 if w > 50 { Text(anim.title.isEmpty ? OverlayAnimation.typeLabel(anim.type) : anim.title)
                                     .font(.system(size: 9)).lineLimit(1).foregroundStyle(.white).padding(.horizontal, 3) }
                             }
-                            .frame(width: w, height: rowH - 2)
-                            .offset(x: x(anim.start), y: 18 + (rowH + 4) * 2 + 1)
+                            .frame(width: w, height: rows[5] - 2).offset(x: x(anim.start), y: rowY(5) + 1)
                             .help("\(OverlayAnimation.typeLabel(anim.type)): \(anim.title)")
                             .onTapGesture { onSeek(anim.start) }
                     }
 
                     // Trimmed head/tail
                     Rectangle().fill(.black.opacity(0.55))
-                        .frame(width: max(0, x(edit.trimStart) - labelW), height: 110).offset(x: labelW, y: 18)
+                        .frame(width: max(0, x(edit.trimStart) - labelW), height: totalH - rulerH).offset(x: labelW, y: rulerH)
                     if let e = edit.trimEnd {
                         Rectangle().fill(.black.opacity(0.55))
-                            .frame(width: max(0, x(duration) - x(e)), height: 110).offset(x: x(e), y: 18)
+                            .frame(width: max(0, x(duration) - x(e)), height: totalH - rulerH).offset(x: x(e), y: rulerH)
                     }
                     if let m = markIn {
-                        Rectangle().fill(Theme.warning).frame(width: 2, height: 110).offset(x: x(m), y: 18)
+                        Rectangle().fill(Theme.warning).frame(width: 2, height: totalH - rulerH).offset(x: x(m), y: rulerH)
                     }
 
-                    // Playhead across all rows
+                    // Playhead across all tracks
                     ZStack(alignment: .top) {
-                        Rectangle().fill(.white).frame(width: 1.5, height: 128)
-                        Circle().fill(.white).frame(width: 9, height: 9).offset(y: -2)
+                        Rectangle().fill(playhead).frame(width: 1.5, height: totalH)
+                        Image(systemName: "arrowtriangle.down.fill").font(.system(size: 9)).foregroundStyle(playhead).offset(y: -1)
                     }
-                    .frame(width: 9, height: 128, alignment: .top)
+                    .frame(width: 11, height: totalH, alignment: .top)
                     .shadow(color: .black.opacity(0.5), radius: 2)
-                    .offset(x: x(time) - 4.5)
+                    .offset(x: x(time) - 5.5)
                     .allowsHitTesting(false)
                 }
                 .contentShape(Rectangle())
@@ -2258,13 +2326,15 @@ struct TimelineBar: View {
                     onSeek(max(0, min(duration, Double((v.location.x - labelW) / area) * duration)))
                 })
             }
-            .frame(height: 128)
+            .frame(height: totalH)
 
             HStack(spacing: 12) {
-                legendItem(Theme.accent.opacity(0.5), tr("דיבור (לחץ לקפוץ)", "Speech (click to jump)"))
-                legendItem(Theme.danger.opacity(0.75), tr("חיתוך ידני", "Manual cut"))
-                legendItem(Theme.warning.opacity(0.75), tr("חיתוך AI (גמגומים וטייקים)", "AI cut (stumbles & retakes)"))
-                legendItem(Theme.info.opacity(0.85), tr("אנימציה", "Animation"))
+                legendItem(audioGreen, tr("סאונד אולפן", "Studio audio"))
+                legendItem(Theme.accent.opacity(0.55), tr("כתוביות (לחץ לקפוץ)", "Captions (click to jump)"))
+                legendItem(Theme.warning.opacity(0.85), tr("חיתוך AI", "AI cut"))
+                legendItem(Theme.danger.opacity(0.85), tr("חיתוך ידני", "Manual cut"))
+                legendItem(Color(red: 0.60, green: 0.40, blue: 0.95), tr("ריל", "Reel"))
+                legendItem(Color(red: 0.93, green: 0.35, blue: 0.62), tr("סטורי", "Story"))
                 Spacer(minLength: 0)
             }
         }
