@@ -84,7 +84,7 @@ DEFAULT_EDIT = {
     "remove_silence": True, "enhance": True, "cam_x": 0.86, "cam_y": 0.78, "cam_size": 0.25,
     "trim_start": 0.0, "trim_end": None, "cuts": [], "intro": None, "outro": None,
     "chapters": [], "clips": [], "ai_summary": None,
-    "voice_commands": True, "claude_auto": False,
+    "voice_commands": True, "claude_auto": True,
     "logo": None, "logo_pos": "tr", "logo_size": 0.12, "logo_opacity": 0.85,
     "background": "none", "background_blur": 0.65, "background_preset": "ocean", "background_image": None,
     "stage_theme": "midnight", "cam_shape": "circle", "screen_padding": 0.0, "screen_radius": 18.0,
@@ -1663,13 +1663,19 @@ def run_command(a, s: Path):
         raise SystemExit(f"Unknown AI provider: {provider}")
     if a.cmd == "enhance" or (a.cmd in ("all", "director_all") and edit["enhance"]):
         enhance(s)
-    if a.cmd == "transcribe" or (a.cmd == "director_all" and not load_segments(s)) or (a.cmd == "all" and (edit["captions"] or edit["claude_auto"] or edit["voice_commands"])
+    if a.cmd == "transcribe" or (a.cmd in ("claude", "ai_edit", "ai_animate", "ai_director", "ai_clips") and not load_segments(s)) or (a.cmd == "director_all" and not load_segments(s)) or (a.cmd == "all" and (edit["captions"] or edit["claude_auto"] or edit["voice_commands"])
                                   and not (s / "segments.json").exists()):
         transcribe(s, edit["lang"])
     if a.cmd in ("transcribe", "autocut", "director_all") or (a.cmd == "all" and (s / "segments.json").exists()):
         apply_auto_cuts(s, edit)
-    if a.cmd in ("claude", "ai_edit") or (a.cmd == "all" and edit["claude_auto"]):
+    if a.cmd in ("claude", "ai_edit"):
         ai_edit(s, edit, a.instruction, a.auto or not a.instruction.strip(), provider)
+    elif a.cmd == "all" and edit["claude_auto"]:
+        # Part of the one-click export: a missing AI login must not stop transcription, captions and render.
+        try:
+            ai_edit(s, edit, a.instruction, True, provider)
+        except EngineError as exc:
+            log(f"WARNING: AI clean-up skipped ({exc}). Sign in under Settings > AI accounts to also remove stumbles and false starts.")
     if a.cmd == "ai_animate":
         ai_animate(s, edit, a.instruction, provider)
     if a.cmd in ("ai_director", "ai_clips", "director_all"):

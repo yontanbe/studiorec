@@ -641,9 +641,9 @@ struct EditorView: View {
 
                 Button(tr("בצע", "Apply"), action: runAIEdit)
                     .buttonStyle(.sr(.primary, size: .small))
-                    .disabled(engine.running || segments.isEmpty || state.aiInstruction.trimmingCharacters(in: .whitespaces).isEmpty)
+                    .disabled(engine.running || state.aiInstruction.trimmingCharacters(in: .whitespaces).isEmpty)
             }
-            .disabled(engine.running || segments.isEmpty)
+            .disabled(engine.running)
 
             HStack(spacing: 8) {
                 Button {
@@ -652,7 +652,7 @@ struct EditorView: View {
                     Label(tr("נקה גמגומים וטייקים", "Clean Stumbles & Retakes"), systemImage: "wand.and.stars")
                 }
                 .buttonStyle(.sr(.secondary, size: .small))
-                .disabled(engine.running || segments.isEmpty)
+                .disabled(engine.running)
 
                 Button {
                     saveAndRun("ai_animate", provider: p)
@@ -660,7 +660,7 @@ struct EditorView: View {
                     Label(tr("הצע אנימציות למצגת", "Auto Presentation Animations"), systemImage: "sparkles.rectangle.stack")
                 }
                 .buttonStyle(.sr(.secondary, size: .small))
-                .disabled(engine.running || segments.isEmpty)
+                .disabled(engine.running)
 
                 Spacer(minLength: 0)
             }
@@ -676,7 +676,7 @@ struct EditorView: View {
                     Button(tr("עצור", "Stop")) { engine.cancel() }
                         .buttonStyle(.sr(.destructive, size: .small))
                 } else if segments.isEmpty {
-                    SRBadge(tr("צריך תמלול קודם", "Needs a transcript first"), icon: "exclamationmark.circle", tone: .warning)
+                    SRBadge(tr("התמלול ירוץ אוטומטית", "Transcript runs automatically"), icon: "text.bubble", tone: .neutral)
                 }
             }
             .font(.callout)
@@ -687,7 +687,7 @@ struct EditorView: View {
 
     private func runAIEdit() {
         let text = state.aiInstruction.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty, !segments.isEmpty, !engine.running else { return }
+        guard !text.isEmpty, !engine.running else { return }
         saveAndRun("ai_edit", provider: activeProvider, args: ["--instruction", text])
         state.aiInstruction = ""
     }
@@ -713,7 +713,7 @@ struct EditorView: View {
                 SREmptyState(
                     icon: "text.bubble",
                     title: tr("אין עדיין תמלול", "No transcript yet"),
-                    message: tr("לחץ תמלל בחלונית הפעולות", "Click Transcribe in Actions")
+                    message: tr("לחץ \"ייצא\" ותמלול, חיתוכים וכתוביות יקרו אוטומטית", "Press Export: transcript, cuts and captions run automatically")
                 )
                 Spacer(minLength: 0)
             } else {
@@ -900,7 +900,7 @@ struct EditorView: View {
                 }
                 .buttonStyle(.sr(.secondary, size: .small))
                 .controlSize(.small)
-                .disabled(engine.running || segments.isEmpty)
+                .disabled(engine.running)
 
                 Button {
                     saveAndRun("render_clips", useEdit: true)
@@ -1153,7 +1153,7 @@ struct EditorView: View {
                 }
                 .buttonStyle(.sr(.secondary, size: .small))
                 .controlSize(.mini)
-                .disabled(engine.running || segments.isEmpty)
+                .disabled(engine.running)
             }
 
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 90), spacing: 6)], spacing: 6) {
@@ -1647,8 +1647,10 @@ struct EditorView: View {
                 Button(tr("תמלל", "Transcribe")) {
                     saveAndRun("transcribe")
                 }
+                // Export runs the whole pipeline (clean audio, transcribe, cut, AI clean-up, captions, render).
                 Button(tr("ייצא", "Export")) {
-                    saveAndRun("render", useEdit: true)
+                    if aiAuth.status(for: activeProvider).authenticated { edit.claudeAuto = true }
+                    saveAndRun("all", useEdit: true, provider: activeProvider)
                 }
             }
             .frame(maxWidth: .infinity)
@@ -2103,80 +2105,170 @@ struct TimelineBar: View {
     let markIn: Double?
     let onSeek: (Double) -> Void
 
-    var body: some View {
-        GeometryReader { g in
-            let w = g.size.width
-            let x: (Double) -> CGFloat = { t in duration > 0 ? CGFloat(t / duration) * w : 0 }
-            ZStack(alignment: .leading) {
-                RoundedRectangle(cornerRadius: Theme.Radius.sm, style: .continuous).fill(Theme.well)
-                    .overlay(RoundedRectangle(cornerRadius: Theme.Radius.sm, style: .continuous).strokeBorder(Theme.hairline, lineWidth: 0.5))
+    private let labelW: CGFloat = 70
+    private let rowH: CGFloat = 26
 
-                ForEach(Array(segments.enumerated()), id: \.offset) { _, s in
-                    RoundedRectangle(cornerRadius: 3, style: .continuous)
-                        .fill(Theme.accent.opacity(0.45))
-                        .overlay(RoundedRectangle(cornerRadius: 3, style: .continuous).strokeBorder(Theme.accent.opacity(0.6), lineWidth: 0.5))
-                        .frame(width: max(1, x(s.end) - x(s.start)), height: 18)
-                        .offset(x: x(s.start))
-                }
+    private func clock(_ t: Double) -> String {
+        let n = Int(max(0, t).rounded())
+        return String(format: "%d:%02d", n / 60, n % 60)
+    }
 
-                Rectangle().fill(.black.opacity(0.65)).frame(width: x(edit.trimStart))
-                if let e = edit.trimEnd {
-                    Rectangle().fill(.black.opacity(0.65)).frame(width: max(0, w - x(e))).offset(x: x(e))
-                }
+    private func isAI(_ source: String?) -> Bool {
+        (source ?? "").hasPrefix("claude") || (source ?? "").hasPrefix("ai")
+    }
 
-                ForEach(edit.cuts, id: \.self) { c in
-                    let isAI = (c.source ?? "").hasPrefix("claude") || (c.source ?? "").hasPrefix("ai")
-                    if c.accepted {
-                        Rectangle()
-                            .fill((isAI ? Theme.warning : Theme.danger).opacity(0.55))
-                            .frame(width: max(2, x(c.end) - x(c.start)))
-                            .offset(x: x(c.start))
-                    } else {
-                        Rectangle()
-                            .stroke(Color.gray.opacity(0.45), style: StrokeStyle(lineWidth: 1, dash: [3, 2]))
-                            .frame(width: max(2, x(c.end) - x(c.start)))
-                            .offset(x: x(c.start))
-                    }
-                }
-
-                // תגי אנימציות למצגת (זום בכחול-מידע, השאר בצבע הדגש)
-                ForEach(edit.animations) { anim in
-                    let animW = max(6, x(anim.end) - x(anim.start))
-                    Capsule()
-                        .fill(anim.type == "zoom" ? Theme.info.opacity(0.85) : Theme.accent.opacity(0.88))
-                        .frame(width: animW, height: 6)
-                        .offset(x: x(anim.start), y: 15)
-                        .help("\(OverlayAnimation.typeLabel(anim.type)): \(anim.title)")
-                        .onTapGesture { onSeek(anim.start) }
-                }
-
-                ForEach(Array(markers.enumerated()), id: \.offset) { _, m in
-                    Image(systemName: m.type == "cut_prev" ? "scissors" : "bookmark.fill")
-                        .font(.system(size: 9))
-                        .foregroundStyle(Theme.warning)
-                        .offset(x: x(m.time) - 5, y: -15)
-                }
-
-                if let m = markIn {
-                    Rectangle().fill(Theme.warning).frame(width: 2).offset(x: x(m))
-                }
-
-                ZStack(alignment: .top) {
-                    Rectangle().fill(.white).frame(width: 1.5)
-                    Circle().fill(.white).frame(width: 9, height: 9).offset(y: -4)
-                }
-                .frame(width: 9)
-                .shadow(color: .black.opacity(0.5), radius: 2)
-                .offset(x: x(time) - 4.5)
-            }
-            .contentShape(Rectangle())
-            .gesture(DragGesture(minimumDistance: 0).onChanged { v in
-                guard w > 0 else { return }
-                onSeek(max(0, min(duration, Double(v.location.x / w) * duration)))
-            })
+    private func rowLabel(_ text: String, _ icon: String) -> some View {
+        HStack(spacing: 4) {
+            Image(systemName: icon).font(.system(size: 9))
+            Text(text).font(.system(size: 10, weight: .medium))
         }
-        .frame(height: 48)
-        .padding(.top, 10)
+        .foregroundStyle(Theme.textSecondary)
+        .frame(width: labelW, height: rowH, alignment: .leading)
+    }
+
+    private func legendItem(_ color: Color, _ text: String) -> some View {
+        HStack(spacing: 4) {
+            RoundedRectangle(cornerRadius: 2).fill(color).frame(width: 10, height: 10)
+            Text(text).font(.system(size: 10)).foregroundStyle(Theme.textSecondary)
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            GeometryReader { g in
+                let area = max(1, g.size.width - labelW)
+                let x: (Double) -> CGFloat = { t in
+                    labelW + (duration > 0 ? CGFloat(min(max(t, 0), duration) / duration) * area : 0)
+                }
+                let step: Double = [1, 2, 5, 10, 15, 30, 60, 120, 300].first {
+                    duration > 0 && CGFloat($0 / duration) * area >= 56
+                } ?? 300
+                ZStack(alignment: .topLeading) {
+                    RoundedRectangle(cornerRadius: Theme.Radius.sm, style: .continuous).fill(Theme.well)
+                        .overlay(RoundedRectangle(cornerRadius: Theme.Radius.sm, style: .continuous)
+                            .strokeBorder(Theme.hairline, lineWidth: 0.5))
+
+                    // Ruler
+                    ForEach(Array(stride(from: 0.0, through: max(duration, 0), by: step)), id: \.self) { t in
+                        Rectangle().fill(Theme.hairline).frame(width: 0.5, height: 128).offset(x: x(t), y: 0)
+                        Text(clock(t)).font(.system(size: 9).monospacedDigit())
+                            .foregroundStyle(Theme.textTertiary)
+                            .offset(x: x(t) + 3, y: 2)
+                    }
+
+                    // Row labels
+                    VStack(alignment: .leading, spacing: 4) {
+                        rowLabel(tr("דיבור", "Speech"), "waveform")
+                        rowLabel(tr("חיתוכים", "Cuts"), "scissors")
+                        rowLabel(tr("אנימציות", "Animations"), "sparkles")
+                    }
+                    .padding(.leading, 8)
+                    .offset(y: 18)
+
+                    // Speech row: transcript segments with their first words
+                    if segments.isEmpty {
+                        Text(tr("אין תמלול עדיין. לחץ \"ייצא\" והכל יקרה אוטומטית.",
+                                "No transcript yet. Press Export and everything runs automatically."))
+                            .font(.system(size: 10)).foregroundStyle(Theme.textTertiary)
+                            .offset(x: labelW + 6, y: 18 + 6)
+                    }
+                    ForEach(Array(segments.enumerated()), id: \.offset) { _, sg in
+                        let w = max(2, x(sg.end) - x(sg.start))
+                        RoundedRectangle(cornerRadius: 3, style: .continuous)
+                            .fill(Theme.accent.opacity(0.5))
+                            .overlay(alignment: .leading) {
+                                if w > 44 {
+                                    Text(sg.text).font(.system(size: 9)).lineLimit(1)
+                                        .foregroundStyle(.white.opacity(0.9)).padding(.horizontal, 3)
+                                        .environment(\.layoutDirection, .rightToLeft)
+                                }
+                            }
+                            .frame(width: w, height: rowH - 2)
+                            .offset(x: x(sg.start), y: 18 + 1)
+                            .help(sg.text)
+                            .onTapGesture { onSeek(sg.start) }
+                    }
+
+                    // Cuts row: red = manual/voice, orange = AI, dashed = rejected
+                    ForEach(edit.cuts, id: \.self) { c in
+                        let w = max(4, x(c.end) - x(c.start))
+                        let ai = isAI(c.source)
+                        Group {
+                            if c.accepted {
+                                RoundedRectangle(cornerRadius: 3, style: .continuous)
+                                    .fill((ai ? Theme.warning : Theme.danger).opacity(0.75))
+                                    .overlay {
+                                        if w > 30 { Text(ai ? "AI" : tr("ידני", "Manual")).font(.system(size: 9, weight: .bold)).foregroundStyle(.black.opacity(0.8)) }
+                                    }
+                            } else {
+                                RoundedRectangle(cornerRadius: 3, style: .continuous)
+                                    .stroke(Color.gray.opacity(0.7), style: StrokeStyle(lineWidth: 1, dash: [3, 2]))
+                            }
+                        }
+                        .frame(width: w, height: rowH - 2)
+                        .offset(x: x(c.start), y: 18 + rowH + 4 + 1)
+                        .help(c.accepted ? tr("נחתך", "Cut") : tr("חיתוך שנדחה", "Rejected cut"))
+                        .onTapGesture { onSeek(c.start) }
+                    }
+                    ForEach(Array(markers.enumerated()), id: \.offset) { _, m in
+                        Image(systemName: m.type == "cut_prev" ? "scissors" : "bookmark.fill")
+                            .font(.system(size: 9)).foregroundStyle(Theme.warning)
+                            .offset(x: x(m.time) - 5, y: 18 + rowH + 4 + 7)
+                    }
+
+                    // Animations row
+                    ForEach(edit.animations) { anim in
+                        let w = max(8, x(anim.end) - x(anim.start))
+                        RoundedRectangle(cornerRadius: 3, style: .continuous)
+                            .fill(anim.type == "zoom" ? Theme.info.opacity(0.85) : Theme.accent.opacity(0.9))
+                            .overlay {
+                                if w > 50 { Text(anim.title.isEmpty ? OverlayAnimation.typeLabel(anim.type) : anim.title)
+                                    .font(.system(size: 9)).lineLimit(1).foregroundStyle(.white).padding(.horizontal, 3) }
+                            }
+                            .frame(width: w, height: rowH - 2)
+                            .offset(x: x(anim.start), y: 18 + (rowH + 4) * 2 + 1)
+                            .help("\(OverlayAnimation.typeLabel(anim.type)): \(anim.title)")
+                            .onTapGesture { onSeek(anim.start) }
+                    }
+
+                    // Trimmed head/tail
+                    Rectangle().fill(.black.opacity(0.55))
+                        .frame(width: max(0, x(edit.trimStart) - labelW), height: 110).offset(x: labelW, y: 18)
+                    if let e = edit.trimEnd {
+                        Rectangle().fill(.black.opacity(0.55))
+                            .frame(width: max(0, x(duration) - x(e)), height: 110).offset(x: x(e), y: 18)
+                    }
+                    if let m = markIn {
+                        Rectangle().fill(Theme.warning).frame(width: 2, height: 110).offset(x: x(m), y: 18)
+                    }
+
+                    // Playhead across all rows
+                    ZStack(alignment: .top) {
+                        Rectangle().fill(.white).frame(width: 1.5, height: 128)
+                        Circle().fill(.white).frame(width: 9, height: 9).offset(y: -2)
+                    }
+                    .frame(width: 9, height: 128, alignment: .top)
+                    .shadow(color: .black.opacity(0.5), radius: 2)
+                    .offset(x: x(time) - 4.5)
+                    .allowsHitTesting(false)
+                }
+                .contentShape(Rectangle())
+                .gesture(DragGesture(minimumDistance: 0).onChanged { v in
+                    guard duration > 0 else { return }
+                    onSeek(max(0, min(duration, Double((v.location.x - labelW) / area) * duration)))
+                })
+            }
+            .frame(height: 128)
+
+            HStack(spacing: 12) {
+                legendItem(Theme.accent.opacity(0.5), tr("דיבור (לחץ לקפוץ)", "Speech (click to jump)"))
+                legendItem(Theme.danger.opacity(0.75), tr("חיתוך ידני", "Manual cut"))
+                legendItem(Theme.warning.opacity(0.75), tr("חיתוך AI (גמגומים וטייקים)", "AI cut (stumbles & retakes)"))
+                legendItem(Theme.info.opacity(0.85), tr("אנימציה", "Animation"))
+                Spacer(minLength: 0)
+            }
+        }
+        .padding(.top, 6)
         .environment(\.layoutDirection, .leftToRight)
     }
 }

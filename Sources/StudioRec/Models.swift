@@ -514,7 +514,7 @@ struct EditState: Codable, Equatable {
     var removeSilence = true
     var enhance = true
     var voiceCommands = true
-    var claudeAuto = false
+    var claudeAuto = true
     var camX = 0.86
     var camY = 0.78
     var camSize = 0.25
