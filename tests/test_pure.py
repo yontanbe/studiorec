@@ -187,14 +187,21 @@ class AiHelpers(unittest.TestCase):
 
     def test_ai_edit_only_accepts_real_segment_indices(self):
         d = S.tmpdir()
-        S.write_segments(d, [{"start": 0, "end": 1, "text": "a"}, {"start": 1, "end": 2, "text": "b"}])
+        S.write_segments(d, [{"start": 0, "end": 9, "text": "a"}, {"start": 9, "end": 10, "text": "b"}])
         edit = e.clean_edit({})
         reply = json.dumps({"remove": [1, 1, -1, 7, "0", True, 1.0, 10 ** 30], "notes": "n" * 5000})
         with mock.patch.object(e, "run_ai_prompt", return_value=reply):
             e.ai_edit(d, edit, "", True, "gemini")
         saved = e.load_edit(d)
-        self.assertEqual([(c["start"], c["end"], c["source"]) for c in saved["cuts"]], [(1, 2, "ai-auto")])
+        self.assertEqual([(c["start"], c["end"], c["source"]) for c in saved["cuts"]], [(9, 10, "ai-auto")])
         self.assertLessEqual(len((d / "claude_notes.txt").read_text(encoding="utf-8")), 1500)
+
+    def test_auto_cleanup_never_removes_more_than_the_safety_cap(self):
+        d = S.tmpdir()
+        S.write_segments(d, [{"start": i, "end": i + 1, "text": str(i)} for i in range(10)])
+        with mock.patch.object(e, "run_ai_prompt", return_value=json.dumps({"remove": list(range(10)), "notes": ""})):
+            e.ai_edit(d, e.clean_edit({}), "", True, "gemini")
+        self.assertLessEqual(sum(c["end"] - c["start"] for c in e.load_edit(d)["cuts"]), 1.5)
 
     def test_prompt_injection_in_transcript_cannot_reach_a_path_or_filter(self):
         d = S.tmpdir()
