@@ -31,15 +31,20 @@ func render(_ px: Int) -> Data {
     squircle.fill()
     NSGraphicsContext.restoreGraphicsState()
 
-    // background gradient
+    // background gradient: deep indigo to near-black violet
     squircle.addClip()
-    NSGradient(colors: [NSColor(red: 0.13, green: 0.14, blue: 0.20, alpha: 1),
-                        NSColor(red: 0.04, green: 0.045, blue: 0.07, alpha: 1)])!
+    NSGradient(colors: [NSColor(red: 0.20, green: 0.17, blue: 0.42, alpha: 1),
+                        NSColor(red: 0.07, green: 0.06, blue: 0.17, alpha: 1),
+                        NSColor(red: 0.03, green: 0.03, blue: 0.08, alpha: 1)])!
         .draw(in: body, angle: -90)
 
+    // soft coloured glow behind the mark
+    NSGradient(colors: [NSColor(red: 1.0, green: 0.25, blue: 0.30, alpha: 0.38), NSColor(red: 1.0, green: 0.25, blue: 0.30, alpha: 0)])!
+        .draw(fromCenter: NSPoint(x: 512, y: 512), radius: 0, toCenter: NSPoint(x: 512, y: 512), radius: 430, options: [])
+
     // top highlight
-    NSGradient(colors: [NSColor.white.withAlphaComponent(0.14), NSColor.white.withAlphaComponent(0)])!
-        .draw(in: NSRect(x: 100, y: 520, width: 824, height: 404), angle: -90)
+    NSGradient(colors: [NSColor.white.withAlphaComponent(0.18), NSColor.white.withAlphaComponent(0)])!
+        .draw(in: NSRect(x: 100, y: 560, width: 824, height: 364), angle: -90)
 
     // record ring + red core
     let c = NSPoint(x: 512, y: 512)
@@ -49,7 +54,7 @@ func render(_ px: Int) -> Data {
     let ringR: CGFloat = tiny ? 280 : 270
     let ring = NSBezierPath(ovalIn: NSRect(x: c.x - ringR, y: c.y - ringR, width: ringR * 2, height: ringR * 2))
     ring.lineWidth = tiny ? 72 : 40
-    NSColor.white.withAlphaComponent(0.92).setStroke()
+    NSColor(red: 0.93, green: 0.92, blue: 1.0, alpha: 0.95).setStroke()
     ring.stroke()
 
     let coreR: CGFloat = tiny ? 150 : 170
