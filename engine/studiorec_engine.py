@@ -84,7 +84,7 @@ DEFAULT_EDIT = {
     "remove_silence": True, "enhance": True, "cam_x": 0.86, "cam_y": 0.78, "cam_size": 0.25,
     "trim_start": 0.0, "trim_end": None, "cuts": [], "intro": None, "outro": None,
     "chapters": [], "clips": [], "ai_summary": None,
-    "voice_commands": True, "claude_auto": True,
+    "voice_commands": True, "claude_auto": True, "music_bed": True,
     "logo": None, "logo_pos": "tr", "logo_size": 0.12, "logo_opacity": 0.85,
     "background": "none", "background_blur": 0.65, "background_preset": "ocean", "background_image": None,
     "stage_theme": "midnight", "cam_shape": "circle", "screen_padding": 0.0, "screen_radius": 18.0,
@@ -1301,6 +1301,42 @@ def mixed_audio(graph, audio, s, edit, input_options=()):
     return audio_map
 
 
+MUSIC_BED_SECONDS = 6.5
+
+
+def music_bed_path() -> Path:
+    """Soft ambient pad (Am9 chord, slow shimmer) synthesised locally with ffmpeg: no download, no licence.
+    6.5 s long: it swells in, then slowly fades away over ~5 s."""
+    path = ROOT / "assets" / "ambient_bed.wav"
+    if path.exists() and path.stat().st_size > 1000:
+        return path
+    path.parent.mkdir(parents=True, exist_ok=True)
+    expr = ("0.05*sin(2*PI*110*t)+0.04*sin(2*PI*164.81*t)+0.035*sin(2*PI*220*t)"
+            "+0.03*sin(2*PI*261.63*t)*(0.6+0.4*sin(2*PI*0.3*t))+0.025*sin(2*PI*329.63*t)*(0.6+0.4*sin(2*PI*0.21*t))"
+            "+0.015*sin(2*PI*493.88*t)*(0.5+0.5*sin(2*PI*0.17*t))")
+    tmp = path.with_suffix(".tmp.wav")
+    ff("-f", "lavfi", "-i", f"aevalsrc='{expr}':s=48000:d={MUSIC_BED_SECONDS}",
+       "-af", "lowpass=f=1800,aecho=0.8:0.7:120|230:0.35|0.25,aformat=channel_layouts=stereo,volume=1.6,"
+              f"afade=t=in:d=1.2,afade=t=out:st=1.8:d={MUSIC_BED_SECONDS-1.8}", "-c:a", "pcm_s16le", tmp)
+    tmp.replace(path)
+    return path
+
+
+def add_music_bed(graph, sound, body):
+    """Quiet music at the very start and the very end: swells in, fades away over ~5 s (same at the end)."""
+    bed = str(music_bed_path())
+    length = MUSIC_BED_SECONDS
+    labels = [sound]
+    first = graph.input(bed)
+    labels.append(graph.filter([f"{first}:a:0"], "aresample=48000,aformat=channel_layouts=stereo"))
+    if body > length * 2 + 2:
+        second = graph.input(bed)
+        delay = int((body - length) * 1000)
+        labels.append(graph.filter([f"{second}:a:0"],
+                                   f"aresample=48000,aformat=channel_layouts=stereo,adelay={delay}|{delay}"))
+    return graph.filter(labels, f"amix=inputs={len(labels)}:normalize=0:duration=first:dropout_transition=0")
+
+
 def mix_sfx(graph, audio_map, events, work, max_events=24):
     """Mix subtle procedural studio SFX (whoosh, pop, chime, hook riser) into audio_map."""
     if not events:
@@ -1432,6 +1468,11 @@ def render_session(s, edit, work):
         except Exception:
             pass
     sound = cut_audio(ag, sound, keep if not whole else [(0.0, dur)], 0.0)
+    if edit.get("music_bed", True) and body > 3:
+        try:
+            sound = add_music_bed(ag, sound, body)
+        except Exception as exc:  # music is a bonus; never fail the export because of it
+            log(f"WARNING music bed skipped: {exc}")
     video_parts, audio_parts, total = [video], [sound], body
     pieces = {}
     for key in ("intro", "outro"):

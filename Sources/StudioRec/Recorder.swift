@@ -35,7 +35,7 @@ final class Recorder: NSObject, ObservableObject {
     @Published var micID = ""
     @Published var selectedPreset: TemplatePreset = TemplatePreset.builtIn[0]
     @Published var activeLayout = "loom"
-    @Published var liveBackground = BackgroundConfig()
+    @Published var liveBackground = BackgroundConfig.loadLast()
     @Published var isCapturingMicAudio = false
     @Published var script: String = UserDefaults.standard.string(forKey: "prompterScript") ?? "" {
         didSet { UserDefaults.standard.set(script, forKey: "prompterScript") }
@@ -87,6 +87,7 @@ final class Recorder: NSObject, ObservableObject {
         super.init()
         status = tr("מוכן להקלטה", "Ready to record")
         AppLifecycle.recorder = self
+        cameraPipeline.background = liveBackground   // remembered from the last session
         refreshDisplayInfos()
         observeSystemEvents()
     }
@@ -245,6 +246,7 @@ final class Recorder: NSObject, ObservableObject {
 
     func updateLiveBackground(_ config: BackgroundConfig) {
         liveBackground = config
+        config.saveAsLast()
         cameraPipeline.background = config
     }
 

@@ -1641,6 +1641,7 @@ struct EditorView: View {
         card(tr("סאונד ועריכה", "Audio & Editing")) {
             Toggle(tr("סאונד פודקאסט אולפני", "Studio podcast sound"), isOn: $edit.enhance)
             Toggle(tr("הסרת שתיקות ארוכות", "Remove long silences"), isOn: $edit.removeSilence)
+            Toggle(tr("מוזיקת פתיחה וסיום חלשה (6 שניות)", "Soft intro & outro music (6s)"), isOn: $edit.musicBed)
             Toggle(tr("ניקוי אוטומטי של AI בכל ייצוא", "AI auto clean on every export"), isOn: $edit.claudeAuto)
             if edit.trimStart > 0 {
                 Text(tr("השקט בהתחלה נחתך: \(String(format: "%.1f", edit.trimStart)) שניות",

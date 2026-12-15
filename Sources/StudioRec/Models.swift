@@ -74,6 +74,23 @@ struct BackgroundConfig: Codable, Equatable, Hashable {
 
     enum CodingKeys: String, CodingKey { case mode, blurStrength, gradientPreset, imagePath, edge }
 
+    private static let lastKey = "lastLiveBackground"
+
+    /// The live camera background chosen last time the app was used (blur, gradient, image...).
+    static func loadLast() -> BackgroundConfig {
+        guard let data = UserDefaults.standard.data(forKey: lastKey),
+              var cfg = try? JSONDecoder().decode(BackgroundConfig.self, from: data) else { return BackgroundConfig() }
+        if let path = cfg.imagePath, !FileManager.default.fileExists(atPath: path) {
+            cfg.imagePath = nil
+            if cfg.mode == .image { cfg.mode = .none }
+        }
+        return cfg
+    }
+
+    func saveAsLast() {
+        if let data = try? JSONEncoder().encode(self) { UserDefaults.standard.set(data, forKey: Self.lastKey) }
+    }
+
     /// Lenient: missing or unknown values fall back to defaults instead of failing the whole decode.
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -506,6 +523,7 @@ struct EditState: Codable, Equatable {
     var fps = 30
     var includeSystemAudio = true
     var sfxEnabled = true
+    var musicBed = true
     var aiProvider = "claude"
 
     var lang = "he"
@@ -545,6 +563,7 @@ struct EditState: Codable, Equatable {
         case screenRadius = "screen_radius"
         case includeSystemAudio = "include_system_audio"
         case sfxEnabled = "sfx_enabled"
+        case musicBed = "music_bed"
         case aiProvider = "ai_provider"
         case aiSummary = "ai_summary"
         case captionStyle = "caption_style"
@@ -573,6 +592,7 @@ struct EditState: Codable, Equatable {
         e.fps = c.lenient(Int.self, .fps) ?? e.fps
         e.includeSystemAudio = c.lenient(Bool.self, .includeSystemAudio) ?? e.includeSystemAudio
         e.sfxEnabled = c.lenient(Bool.self, .sfxEnabled) ?? e.sfxEnabled
+        e.musicBed = c.lenient(Bool.self, .musicBed) ?? e.musicBed
         e.aiProvider = c.lenient(String.self, .aiProvider) ?? e.aiProvider
         e.lang = c.lenient(String.self, .lang) ?? e.lang
         e.captions = c.lenient(Bool.self, .captions) ?? e.captions
