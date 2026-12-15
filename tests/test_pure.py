@@ -233,7 +233,8 @@ class AiCommandLines(unittest.TestCase):
 
     def test_posix_command_lines_are_unchanged(self):
         self.assertEqual(self.build("claude", "/bin/claude", "P", "darwin")[:2],
-                         (["/bin/claude", "-p", "--output-format", "text", "--tools", ""], "P"))
+                         (["/bin/claude", "-p", "--output-format", "text", "--tools", "", "--model", "sonnet",
+                          "--fallback-model", "haiku", "--settings", '{"advisorModel":"opus"}'], "P"))
         argv, stdin, d = self.build("codex", "/bin/codex", "P", "linux")
         self.assertEqual(argv[:6], ["/bin/codex", "exec", "--skip-git-repo-check", "--sandbox", "read-only", "--ephemeral"])
         self.assertEqual((argv[-1], stdin), ("-", "P"))

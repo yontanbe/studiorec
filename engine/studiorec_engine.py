@@ -590,7 +590,9 @@ def build_ai_command(provider, cli, prompt, output, workdir=None):
     argv for those shims.
     """
     if provider == "claude":
-        return [cli, "-p", "--output-format", "text", "--tools", ""], prompt
+        # Advisor strategy: Sonnet does the work, Opus advises it; Haiku is the fallback when Sonnet is unavailable.
+        return [cli, "-p", "--output-format", "text", "--tools", "", "--model", "sonnet",
+                "--fallback-model", "haiku", "--settings", '{"advisorModel":"opus"}'], prompt
     if provider == "codex":
         return [cli, "exec", "--skip-git-repo-check", "--sandbox", "read-only", "--ephemeral",
                 "-o", str(output), "-"], prompt
@@ -1530,7 +1532,12 @@ def render_clip(s, edit, clip, audio, segments, keep, fps, work, dest):
         sound = mix_sfx(ag, sound, [(0.04, "hook_riser", 0.34)], work)
     captions = kept_captions(segments, keep)
     if captions:
-        video = add_captions(graph, video, captions, clip.get("caption_style") or "graffiti", W, H, length)
+        import overlay_renderer
+        overlay_renderer.CAPTION_ABOVE_SEAM = split  # split clip: camera is the bottom half, keep captions off the face
+        try:
+            video = add_captions(graph, video, captions, clip.get("caption_style") or "graffiti", W, H, length)
+        finally:
+            overlay_renderer.CAPTION_ABOVE_SEAM = False
     hook = work / "hook.png"
     render_clip_hook_card(str(clip.get("hook") or clip.get("title") or ""), str(clip.get("kind")), W, H, hook)
     duration = min(length, 2.5)

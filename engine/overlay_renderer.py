@@ -87,11 +87,18 @@ def has_hebrew(face) -> bool:
         return True
 
 
+# Set while rendering a vertical split clip: captions sit just above the seam between the slide (top)
+# and the camera (bottom), so they never cover the speaker's face.
+CAPTION_ABOVE_SEAM = False
+
+
 def caption_bottom(width, height):
     """Distance from the bottom edge to the lowest caption line.
 
     Portrait video keeps captions above the reel/story controls (about the bottom 14%).
     """
+    if CAPTION_ABOVE_SEAM and height > width:
+        return round(height * 0.52)
     return round(height * (0.14 if height > width else 0.085))
 
 
@@ -454,6 +461,8 @@ def render_circle_mask(d: int, border: int, out_path_mask: Path, out_path_ring: 
 
 def caption_strip(width, height):
     """Height of the bottom band of the frame that a caption image needs to cover."""
+    if CAPTION_ABOVE_SEAM and height > width:
+        return round(height * 0.8)
     return max(2, round(height * (0.6 if height > width else 0.5)))
 
 

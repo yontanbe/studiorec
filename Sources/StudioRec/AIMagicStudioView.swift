@@ -122,6 +122,8 @@ struct AIMagicStudioView: View {
         VStack(spacing: 0) {
             topToolbar
 
+            ExportBar(session: session, edit: $edit, provider: activeProvider)
+
             if showEngineLog || (!engine.running && !engine.lastOK && !engine.log.isEmpty) {
                 engineLogDrawer
             }
@@ -758,6 +760,11 @@ struct AIMagicStudioView: View {
                             .foregroundStyle(.secondary)
                         Text(tr("אין עדיין חיתוכים", "No Cuts Yet"))
                             .font(.headline)
+                        Text(tr("אין מה לאשר כרגע. לא נמצאו גמגומים. אפשר ללחוץ \"ייצא הכל\" למעלה.",
+                                "Nothing to accept right now: no stumbles found. You can press \"Export Everything\" above."))
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Theme.success)
+                            .multilineTextAlignment(.center)
                         Text(tr("הפעל \"✨ נתח הכל (במאי AI)\" כדי שה-AI יזהה גמגומים, טייקים חוזרים ושתיקות עם הסבר לכל חיתוך.",
                                 "Run \"✨ Run AI Director\" so AI detects stumbles, retakes, and filler with explanations for every cut."))
                             .font(.caption)

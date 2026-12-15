@@ -48,6 +48,22 @@ final class EngineRunner: ObservableObject {
     @Published var lastOK = true
     @Published var activeCommand = ""
     @Published var activeArgs: [String] = []
+    /// 0...1, estimated from earlier runs of the same command (time based, never reaches 1 before the end).
+    @Published var progress: Double = 0
+    /// Estimated seconds left for the running job, nil when unknown.
+    @Published var etaSeconds: Double?
+    /// Estimated seconds for the jobs waiting behind the running one.
+    @Published var queuedCount = 0
+    @Published var queuedEtaSeconds: Double = 0
+    /// The last engine STEP line, e.g. "AI director".
+    @Published var detail = ""
+
+    private struct Pending { let cmd: String; let session: RecSession; let edit: EditState?; let provider: AIProviderKind?; let args: [String] }
+    private var queue: [Pending] = []
+    private var activeSession: RecSession?
+    private var startedAt = Date()
+    private var expectedSeconds: Double = 0
+    private var ticker: Task<Void, Never>?
 
     private var currentProcess: Process?
     private var bgTask: Task<Void, Never>?
@@ -94,6 +110,63 @@ final class EngineRunner: ObservableObject {
         }
     }
 
+
+    // MARK: Time estimate (learned from previous runs on this Mac)
+
+    private static let defaultRates: [String: Double] = [   // seconds of work per second of recording
+        "director_all": 3.0, "all": 2.0, "render": 0.8, "render_clips": 1.2, "enhance": 0.25,
+        "transcribe": 0.5, "ai_director": 1.5, "ai_clips": 1.0, "ai_edit": 0.8, "ai_animate": 0.8,
+        "export_audio": 0.1, "prepare": 0.2
+    ]
+
+    static func recordingSeconds(_ s: RecSession) -> Double {
+        if let data = try? Data(contentsOf: s.file("session.json")),
+           let meta = try? JSONDecoder().decode(SessionMeta.self, from: data), let d = meta.duration, d > 0 { return d }
+        return 60
+    }
+
+    static func estimate(_ cmd: String, session: RecSession) -> Double {
+        let learned = UserDefaults.standard.double(forKey: "eta.rate.\(cmd)")
+        let rate = learned > 0 ? learned : (defaultRates[cmd] ?? 1.0)
+        let fixed: Double = ["director_all", "all", "ai_director", "ai_clips", "ai_edit", "ai_animate"].contains(cmd) ? 20 : 3
+        return max(5, recordingSeconds(session) * rate + fixed)
+    }
+
+    private func startTicker() {
+        ticker?.cancel()
+        ticker = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                guard let self, self.running else { return }
+                let elapsed = Date().timeIntervalSince(self.startedAt)
+                let exp = max(1, self.expectedSeconds)
+                self.progress = min(0.95, elapsed / exp)
+                self.etaSeconds = max(5, exp - elapsed)
+            }
+        }
+    }
+
+    private func recordRate(_ cmd: String, session: RecSession, elapsed: Double) {
+        let dur = Self.recordingSeconds(session)
+        guard dur > 0, elapsed > 2 else { return }
+        let fixed: Double = ["director_all", "all", "ai_director", "ai_clips", "ai_edit", "ai_animate"].contains(cmd) ? 20 : 3
+        let rate = max(0.02, (elapsed - fixed) / dur)
+        let old = UserDefaults.standard.double(forKey: "eta.rate.\(cmd)")
+        UserDefaults.standard.set(old > 0 ? old * 0.5 + rate * 0.5 : rate, forKey: "eta.rate.\(cmd)")
+    }
+
+    private func startNextQueued() {
+        guard !running, !queue.isEmpty else { return }
+        let n = queue.removeFirst()
+        refreshQueue()
+        run(n.cmd, session: n.session, edit: n.edit, provider: n.provider, args: n.args)
+    }
+
+    private func refreshQueue() {
+        queuedCount = queue.count
+        queuedEtaSeconds = queue.reduce(0) { $0 + Self.estimate($1.cmd, session: $1.session) }
+    }
+
     /// מריץ פקודה. אם נבחר רקע חדש בעורך לאחר ההקלטה, מעבד אותו מקומית לפני הייצוא.
     func run(
         _ cmd: String,
@@ -102,11 +175,23 @@ final class EngineRunner: ObservableObject {
         provider: AIProviderKind? = nil,
         args: [String] = []
     ) {
-        guard !running else { return }
+        guard !running else {
+            // Another job is running: wait in line instead of being ignored.
+            queue.append(Pending(cmd: cmd, session: session, edit: edit, provider: provider, args: args))
+            refreshQueue()
+            return
+        }
         cancelled = false
         runToken += 1
         let token = runToken
         activeCommand = cmd
+        activeSession = session
+        startedAt = Date()
+        expectedSeconds = Self.estimate(cmd, session: session)
+        progress = 0
+        etaSeconds = expectedSeconds
+        detail = ""
+        startTicker()
 
         var finalArgs = args
         if Self.providerCommands.contains(cmd), let provider, !finalArgs.contains("--provider") {
@@ -170,6 +255,10 @@ final class EngineRunner: ObservableObject {
         guard running else { return }
         cancelled = true
         runToken += 1
+        queue.removeAll()
+        refreshQueue()
+        ticker?.cancel()
+        etaSeconds = nil
         bgTask?.cancel()
         bgTask = nil
         watchdog?.cancel()
@@ -247,6 +336,9 @@ final class EngineRunner: ObservableObject {
             MainActor.assumeIsolated {
                 guard let self, self.runToken == token else { return }
                 self.lastOutputAt = Date()
+                if let stepLine = lines.last(where: { $0.hasPrefix("STEP ") }) {
+                    self.detail = String(stepLine.dropFirst(5))
+                }
                 self.append(lines)
             }
         }
@@ -277,6 +369,11 @@ final class EngineRunner: ObservableObject {
                     self.activeArgs = []
                     self.lastOK = ok
                     self.step = ok ? tr("הסתיים", "Done") : tr("נכשל. ראה לוג", "Failed. See log")
+                    self.ticker?.cancel()
+                    self.progress = ok ? 1 : self.progress
+                    self.etaSeconds = nil
+                    if ok { self.recordRate(cmd, session: session, elapsed: Date().timeIntervalSince(self.startedAt)) }
+                    self.startNextQueued()
                     if ok, ["render", "all", "render_clips", "director_all"].contains(cmd) { NSSound(named: "Glass")?.play() }
                 }
             }

@@ -1683,6 +1683,10 @@ struct EditorView: View {
                     if engine.running { ProgressView().controlSize(.small) }
                     Text(engine.step).font(.callout)
                     Spacer()
+                    if engine.running, let eta = engine.etaSeconds {
+                        Text(tr("נותרו ~\(durationLabel(eta))", "~\(durationLabel(eta)) left"))
+                            .font(.caption.monospacedDigit())
+                    }
                     if engine.running {
                         Button(tr("עצור", "Stop")) { engine.cancel() }
                             .buttonStyle(.sr(.destructive, size: .small))
@@ -1692,6 +1696,7 @@ struct EditorView: View {
                         .buttonStyle(.borderless)
                         .font(.caption)
                 }
+                if engine.running { ProgressView(value: engine.progress) }
                 if state.showLog || !engine.lastOK {
                     ScrollView {
                         Text(engine.log.suffix(80).joined(separator: "\n"))
