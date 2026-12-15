@@ -221,8 +221,8 @@ final class AIAuthManager: ObservableObject {
                 return ProviderStatus(
                     installed: false,
                     authenticated: false,
-                    detail: tr("אפליקציית Antigravity מותקנת, אבל כלי שורת הפקודה agy חסר. התקן אותו והתחבר: agy login",
-                               "The Antigravity app is installed but its agy command-line tool is missing. Install it, then run: agy login"),
+                    detail: tr("אפליקציית Antigravity מותקנת, אבל כלי שורת הפקודה agy חסר. התקן אותו בלחיצה על "התחבר" (מריץ את ההתקנה הרשמית של Google ואז agy login)",
+                               "The Antigravity app is installed but its agy command-line tool is missing. Press Connect to install it (Google's official installer) and then sign in with agy login"),
                     binaryPath: nil
                 )
             }

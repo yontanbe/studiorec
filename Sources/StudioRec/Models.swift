@@ -243,7 +243,7 @@ enum AIProviderKind: String, Codable, CaseIterable, Identifiable {
         switch self {
         case .claude: return "npm install -g @anthropic-ai/claude-code"
         case .codex: return "npm install -g @openai/codex"
-        case .antigravity: return "https://antigravity.google"
+        case .antigravity: return "curl -fsSL https://antigravity.google/cli/install.sh | bash"
         case .gemini: return "npm install -g @google/gemini-cli"
         }
     }
