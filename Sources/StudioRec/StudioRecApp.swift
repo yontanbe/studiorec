@@ -152,7 +152,10 @@ struct ContentView: View {
     }
 
     var body: some View {
-        NavigationSplitView {
+        // A plain HStack instead of NavigationSplitView: under a right-to-left layout on macOS 26 the split
+        // view's sidebar column keeps an invisible hit area on the physical left edge, which swallowed every
+        // click on the left ~240pt of the record screen (camera, mic, display pickers). HStack mirrors cleanly.
+        HStack(spacing: 0) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 2) {
                     sidebarButton(tag: "record") {
@@ -210,7 +213,6 @@ struct ContentView: View {
             .onKeyPress(.upArrow) { moveSelection(-1); return .handled }
             .onKeyPress(.downArrow) { moveSelection(1); return .handled }
             .background(Theme.canvasDeep)
-            .navigationSplitViewColumnWidth(min: 210, ideal: 240)
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 VStack(spacing: Theme.Space.sm) {
                     if !engine.isInstalled {
@@ -297,7 +299,12 @@ struct ContentView: View {
                 .background(Theme.canvasDeep)
                 .overlay(alignment: .top) { SRDivider() }
             }
-        } detail: {
+            .frame(width: 240)
+            .frame(maxHeight: .infinity)
+
+            Rectangle().fill(Theme.hairline).frame(width: 0.5)
+                .ignoresSafeArea(.container, edges: .top)
+
             Group {
             if let sel = selection, sel != "record", let s = library.sessions.first(where: { $0.id == sel }) {
                 // .id כולל את השפה: מסכי הפירוט אינם צופים ב-uiLang בעצמם, ולכן נבנים מחדש בהחלפה.
@@ -307,6 +314,7 @@ struct ContentView: View {
                 RecordView().id("record|\(uiLang)")
             }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .ignoresSafeArea(.container, edges: .top)
         }
         .onAppear { library.reload() }
