@@ -171,11 +171,11 @@ class AiHelpers(unittest.TestCase):
             "not a dict",
         ]
         out = e.normalize_animations(items, 10)
-        self.assertEqual([a["type"] for a in out], ["callout", "zoom"])
-        callout, zoom = out
+        # AI-generated zoom items are dropped: zooms only come from the user.
+        self.assertEqual([a["type"] for a in out], ["callout"])
+        callout = out[0]
         self.assertEqual((len(callout["title"]), len(callout["subtitle"])), (120, 200))
         self.assertEqual((callout["accent"], callout["position"]), ("#FF3B30", "bl"))
-        self.assertEqual((zoom["zoom_scale"], zoom["duration"]), (3, 7))
 
     def test_ai_json_accepts_fence_and_rejects_prose_or_wrong_shape(self):
         with mock.patch.object(e, "run_ai_prompt", return_value='```json\n{"remove":[1]}\n```'):

@@ -712,8 +712,7 @@ def ai_animate(s, edit, instruction, provider):
     segs, transcript = transcript_prompt(s)
     last = max(float(sg["end"]) for sg in segs)
     data = ai_json(provider, f"""Choose 3–7 tasteful, timed presentation & tutorial animations for this recording.
-Use lower_third for a known speaker, chapter at topic shifts, callout for key points, and zoom (zoom_scale 1.22-1.35, 3-6s)
-whenever the speaker demonstrates a tool, clicks a UI control, explains a setting, or highlights a specific part of a slide.
+Use lower_third for a known speaker, chapter at topic shifts, callout for key points. Never use zoom.
 Use the transcript language. Do not invent names. Avoid overlap and keep within {last} seconds.
 Return ONLY JSON matching this example:
 {{"animations":[{{"type":"callout","start":1,"duration":3,"title":"Key point","subtitle":"",
@@ -733,7 +732,7 @@ Transcript data: {transcript}""", "animations")
 def normalize_animations(items, last, screen_video: Path | None = None):
     generated = []
     for item in items:
-        if not isinstance(item, dict) or item.get("type") not in ANIMATIONS:
+        if not isinstance(item, dict) or item.get("type") not in ANIMATIONS or item.get("type") == "zoom":
             continue
         try:
             start = bounded(item["start"], 0, last)
@@ -798,8 +797,7 @@ def director_analysis(segments, provider, lang, clips_only, instruction):
         direction += (" Cuts: be VERY conservative. Mark ONLY stumbles, stutters, false starts and repeated "
                       "takes (keep the last complete take). Never cut content, explanations or tangents; when "
                       "unsure leave the cuts list empty. Mark chapters and suggest tasteful lower_third, chapter, "
-                      "callout, and smart zoom-in/out animations (type='zoom', zoom_scale 1.24-1.35, 3-6s) "
-                      "especially during software/tool demos, UI clicks, settings, or key slide details. "
+                      "callout animations. Never use zoom. "
                       "Summarize the whole supplied material.")
     def analyze(payload, task):
         prompt = (f"{direction}\n{task}\nWrite every title, hook, reason and summary in {lang}. "
@@ -1171,6 +1169,8 @@ def animate(graph, video, edit, W, H, duration):
         if end <= start:
             continue
         if item["type"] == "zoom":
+            if item.get("source") == "ai":
+                continue  # AI never zooms on its own; only zooms the user added are rendered
             ramp = min(0.42, (end-start)/2)
             t = f"(in/{graph.fps})"
             progress = f"clip(min(({t}-{start})/{ramp},({end}-{t})/{ramp}),0,1)"

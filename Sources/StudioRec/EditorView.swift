@@ -1786,7 +1786,7 @@ struct StageMonitorView: View {
 
     private var activeZoom: (scale: CGFloat, anchor: UnitPoint)? {
         guard let z = edit.animations.first(where: {
-            $0.type == "zoom" && preview.time >= $0.start && preview.time <= $0.end
+            $0.type == "zoom" && $0.source != "ai" && preview.time >= $0.start && preview.time <= $0.end
         }) else { return nil }
         let fade = min(0.35, z.duration * 0.25)
         let elapsed = preview.time - z.start
