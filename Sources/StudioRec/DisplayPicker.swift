@@ -146,9 +146,21 @@ struct DisplayPickerView: View {
                             "Grant Screen Recording permission to see live previews of your displays."))
                         .font(Theme.Typo.caption).foregroundStyle(Theme.textSecondary)
                     Spacer(minLength: 0)
-                    Button(tr("הגדרות מערכת", "System Settings")) {
+                    // macOS lists an app under Screen Recording only after the app has asked once, so ask
+                    // first (registers StudioRec in the list), then open the pane.
+                    Button(tr("אשר הרשאה", "Grant access")) {
+                        _ = CGRequestScreenCaptureAccess()
                         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
                             NSWorkspace.shared.open(url)
+                        }
+                    }
+                    .buttonStyle(.sr(.secondary, size: .small))
+                    // The grant only takes effect after the app is reopened.
+                    Button(tr("פתח מחדש", "Relaunch")) {
+                        let config = NSWorkspace.OpenConfiguration()
+                        config.createsNewApplicationInstance = true
+                        NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: config) { _, _ in
+                            DispatchQueue.main.async { NSApp.terminate(nil) }
                         }
                     }
                     .buttonStyle(.sr(.secondary, size: .small))
