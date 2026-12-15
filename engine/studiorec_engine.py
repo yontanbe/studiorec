@@ -10,6 +10,7 @@ Commands (session = a recording folder):
 Settings come from edit.json written by the app editor.
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import contextlib
 from copy import deepcopy
 import errno
@@ -22,6 +23,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -106,6 +108,10 @@ STUDIO_CHAIN = [
 
 def log(msg):
     print(msg, flush=True)
+
+
+CANCELLED = threading.Event()   # set when the user presses Stop: from then on nothing is tried again
+RETRY_PAUSE = 5.0
 
 
 class EngineError(SystemExit):
@@ -343,6 +349,17 @@ def output_size(s, edit):
 
 # ---------------- סאונד ----------------
 
+def is_clean(s: Path) -> bool:
+    """Trying again after a failure must not repeat minutes of sound clean-up that is already done."""
+    clean, mic = s / "mic_clean.wav", s / "mic.wav"
+    if not (clean.exists() and mic.exists()) or clean.stat().st_mtime < mic.stat().st_mtime:
+        return False
+    try:
+        return abs(duration_of(clean) - duration_of(mic)) < 0.1
+    except EngineError:
+        return False
+
+
 def enhance(s: Path):
     log("STEP ניקוי סאונד אולפן")
     src = s / "mic.wav"
@@ -490,7 +507,7 @@ def repair_wav(path: Path):
         return
     fixed = path.with_name(path.stem + ".repair.wav")
     try:
-        ff("-i", path, "-c", "copy", fixed)
+        ff("-i", path, "-c", "copy", "-rf64", "auto", fixed)
         if fixed.stat().st_size < present:
             raise EngineError("WAV repair lost audio")
         fixed.replace(path)
@@ -499,10 +516,64 @@ def repair_wav(path: Path):
     log(f"תוקן קובץ קול שנקטע: {path.name}")
 
 
+PART_KINDS = (("screen", "mov"), ("camera", "mov"), ("mic", "wav"))
+
+
+def part_lengths(s: Path) -> dict:
+    """The real length of every part of a recording: its longest track. After a capture failure one track of a part
+    can be shorter than the others, or missing, and must not pull everything after it out of sync."""
+    lengths = {}
+    for kind, ext in PART_KINDS:
+        for path in s.glob(f"{kind}_[0-9][0-9][0-9].{ext}"):
+            number = path.stem[-3:]
+            try:
+                lengths[number] = max(lengths.get(number, 0.0), duration_of(path))
+            except (EngineError, SystemExit, ValueError, subprocess.SubprocessError):
+                log(f"WARNING: {path.name} cannot be read")
+    return lengths
+
+
+def join_parts(s: Path, kind: str, ext: str, parts: list, lengths: dict, target: Path, tmp: Path):
+    by_number = {p.stem[-3:]: p for p in parts if p.stem[-3:] in lengths}
+    if ext == "wav":
+        # Sound: fill whatever is missing with silence.
+        files = []
+        for number, length in sorted(lengths.items()):
+            part = by_number.get(number)
+            if part is not None and length - duration_of(part) < 0.05:
+                files.append(part)
+                continue
+            filled = tmp / f"fill_{number}.wav"
+            source = ["-i", part] if part is not None else ["-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono"]
+            ff(*source, "-af", f"apad=whole_dur={length:.6f}", "-t", f"{length:.6f}", "-ar", "48000", "-ac", "1",
+               "-c:a", "pcm_s24le", "-rf64", "auto", filled)
+            files.append(filled)
+        lst = tmp / "parts.txt"
+        lst.write_text("".join(f"file '{os.path.relpath(p, tmp)}'\n" for p in files))
+        ff("-f", "concat", "-safe", "0", "-i", lst, "-map", "0", "-c", "copy", "-rf64", "auto", target)
+        return
+    # Picture: the last frame before a gap stays on screen until the next part begins.
+    entries, numbers = [], sorted(lengths)
+    for index, number in enumerate(numbers):
+        if number in by_number:
+            entries.append([by_number[number], lengths[number], duration_of(by_number[number])])
+        elif entries:
+            entries[-1][1] += lengths[number]
+    lst = tmp / "parts.txt"
+    lines = []
+    for path, length, own in entries:
+        lines.append(f"file '../{path.name}'\n")
+        if length - own > 0.05:
+            lines.append(f"duration {length:.6f}\n")
+    lst.write_text("".join(lines))
+    ff("-f", "concat", "-safe", "0", "-i", lst, "-map", "0", "-c", "copy", target)
+
+
 def prepare(s: Path):
     """מחבר חלקים של הקלטה עם השהיות, ובפעם הראשונה חותך את השקט בהתחלה ובסוף."""
     log("STEP הכנה")
-    for kind, ext in (("screen", "mov"), ("camera", "mov"), ("mic", "wav")):
+    lengths = None
+    for kind, ext in PART_KINDS:
         base = s / f"{kind}.{ext}"
         parts = sorted(s.glob(f"{kind}_[0-9][0-9][0-9].{ext}"))
         if ext == "wav":
@@ -510,14 +581,17 @@ def prepare(s: Path):
                 repair_wav(wav)
         if base.exists() or not parts:
             continue
-        if len(parts) == 1:
+        if lengths is None:
+            for wav in s.glob("mic_[0-9][0-9][0-9].wav"):
+                repair_wav(wav)
+            lengths = part_lengths(s)
+        if len(lengths) <= 1 and len(parts) == 1:
             parts[0].rename(base)
+            lengths = None
             continue
         with tempfile.TemporaryDirectory(dir=s) as directory:
             tmp = Path(directory)
-            lst = tmp / "parts.txt"
-            lst.write_text("".join(f"file '../{p.name}'\n" for p in parts))
-            ff("-f", "concat", "-safe", "0", "-i", lst, "-map", "0", "-c", "copy", tmp / base.name)
+            join_parts(s, kind, ext, parts, lengths, tmp / base.name, tmp)
             (tmp / base.name).replace(base)
         log(f"חיברתי {len(parts)} חלקים של {kind}")
     if not (s / "edit.json").exists():
@@ -678,24 +752,35 @@ def transcript_prompt(s):
     return segments, json.dumps(segments, ensure_ascii=False)
 
 
-def ai_json(provider, prompt, key):
-    reply = run_ai_prompt(provider, prompt)
-    # Also accept a single Markdown JSON fence used by older Claude clients.
+def parse_ai_json(reply, key):
+    """The JSON object in a model's reply, or None. Models sometimes wrap it in prose or a code fence, or close the
+    object too early and go on: the part before the mistake is complete and usable."""
     reply = re.sub(r"^\s*```(?:json)?\s*|\s*```\s*$", "", reply)
-    try:
-        data = json.loads(reply)
-    except ValueError:
-        # Legacy Claude edits sometimes include prose before the JSON object.
-        if key == "remove" and provider == "claude" and "{" in reply:
-            try:
-                data, _ = json.JSONDecoder().raw_decode(reply[reply.index("{"):])
-            except ValueError:
-                raise SystemExit(f"{provider} returned invalid JSON / תשובה לא תקינה")
-        else:
-            raise SystemExit(f"{provider} returned invalid JSON / תשובה לא תקינה")
-    if not isinstance(data, dict) or not isinstance(data.get(key), list):
-        raise SystemExit(f"{provider}: expected JSON object containing a {key} array")
-    return data
+    for text in (reply, reply[reply.index("{"):] if "{" in reply else ""):
+        try:
+            data, _ = json.JSONDecoder().raw_decode(text.lstrip())
+        except ValueError:
+            continue
+        if isinstance(data, dict) and isinstance(data.get(key), list):
+            return data
+    return None
+
+
+def ai_json(provider, prompt, key, attempts=3):
+    for attempt in range(1, attempts + 1):
+        try:
+            data, problem = parse_ai_json(run_ai_prompt(provider, prompt), key), "answered in the wrong format"
+        except EngineError as exc:
+            # A dropped connection or an overloaded service passes; a missing tool does not.
+            if CANCELLED.is_set() or "CLI missing" in str(exc) or attempt == attempts:
+                raise
+            data, problem = None, f"did not answer ({exc})"
+            CANCELLED.wait(RETRY_PAUSE * attempt)
+        if data is not None:
+            return data
+        if attempt < attempts:
+            log(f"WARNING: {provider} {problem}, asking again ({attempt}/{attempts - 1})")
+    raise EngineError(f"{provider} returned invalid JSON / תשובה לא תקינה (expected a {key} array)")
 
 
 def ai_edit(s, edit, instruction, auto, provider):
@@ -820,6 +905,9 @@ def chunk_segments(segments):
     return chunks
 
 
+AI_PARALLEL = 4
+
+
 def director_analysis(segments, provider, lang, clips_only, instruction):
     schema = ('"clips":[{"kind":"social or story","start":0,"end":0,"score":85,'
               '"title":"headline","hook":"short opening banner","reason":"why this moment works"}]')
@@ -843,11 +931,35 @@ def director_analysis(segments, provider, lang, clips_only, instruction):
 
     chunks = chunk_segments(segments)
     notes, cuts = [], []
-    for index, chunk in enumerate(chunks, 1):
-        log(f"STEP {provider} transcript {index}/{len(chunks)}")
-        result = analyze(chunk, "Analyze this timed transcript.")
-        if len(chunks) == 1:
-            return result
+    if len(chunks) == 1:
+        log(f"STEP {provider} transcript 1/1")
+        return analyze(chunks[0], "Analyze this timed transcript.")
+
+    def attempt(payload, task):
+        try:
+            return analyze(payload, task)
+        except EngineError as exc:
+            return exc
+
+    # A long recording is several independent questions: ask a few at a time instead of one after the other.
+    def ask(payloads, task, what):
+        answers = [None] * len(payloads)
+        log(f"STEP {provider} {what} 0/{len(payloads)}")
+        with ThreadPoolExecutor(max_workers=AI_PARALLEL) as pool:
+            jobs = {pool.submit(attempt, payload, task): i for i, payload in enumerate(payloads)}
+            for done, job in enumerate(as_completed(jobs), 1):
+                answers[jobs[job]] = job.result()
+                log(f"STEP {provider} {what} {done}/{len(payloads)}")
+        failures = [a for a in answers if isinstance(a, EngineError)]
+        if len(failures) == len(answers):
+            raise failures[0]
+        for failure in failures:
+            log(f"WARNING: one part of the recording was not analysed ({failure})")
+        return answers
+
+    for chunk, result in zip(chunks, ask(chunks, "Analyze this timed transcript.", "transcript")):
+        if isinstance(result, EngineError):
+            continue   # this stretch simply gets no automatic cuts
         for cut in items(result, "cuts"):
             try:
                 start = bounded(cut["start"], chunk[0]["start"], chunk[-1]["end"])
@@ -862,16 +974,22 @@ def director_analysis(segments, provider, lang, clips_only, instruction):
         notes.append(result)
 
     while len(notes) > 1:
-        reduced = []
-        for index in range(0, len(notes), 4):
-            batch = notes[index:index+4]
-            log(f"STEP {provider} synthesis {index//4+1}/{math.ceil(len(notes)/4)}")
-            result = analyze(batch, "Synthesize these consecutive editorial reports. Reconcile overlaps, "
-                             "choose the strongest clips across all reports and cover the full timeline. "
-                             "Local cuts are already retained. Return an empty cuts array.")
+        batches = [notes[index:index+4] for index in range(0, len(notes), 4)]
+        try:
+            reduced = ask(batches, "Synthesize these consecutive editorial reports. Reconcile overlaps, "
+                          "choose the strongest clips across all reports and cover the full timeline. "
+                          "Local cuts are already retained. Return an empty cuts array.", "synthesis")
+        except EngineError as exc:
+            log(f"WARNING: the parts were joined without a final AI pass ({exc})")
+            reduced = [exc] * len(batches)
+        notes = []
+        for batch, result in zip(batches, reduced):
+            if isinstance(result, EngineError):   # keep the parts' own results
+                result = {key: [item for note in batch for item in items(note, key)]
+                          for key in ("clips", "chapters", "animations")}
+                result["ai_summary"] = " ".join(filter(None, (short_text(n.get("ai_summary")) for n in batch)))
             result.pop("cuts", None)
-            reduced.append(result)
-        notes = reduced
+            notes.append(result)
     return dict(notes[0], cuts=cuts)
 
 
@@ -887,7 +1005,7 @@ def short_text(value, fallback="", limit=160):
 def choose_clips(candidates, segments, dur, edit, s):
     he = edit["lang"] == "he"
     layout = "split" if (s / "screen.mov").exists() else "podcast"
-    kept = keep_ranges(dur, dict(edit, trim_start=0, trim_end=dur, remove_silence=False), s / "mic.wav")
+    kept = keep_ranges(dur, dict(edit, remove_silence=False), s / "mic.wav")
     if not kept:
         raise SystemExit("No footage remains for clips after accepted cuts")
     clips = []
@@ -944,6 +1062,9 @@ def ai_director(s, edit, instruction, provider, clips_only=False):
     if not segments:
         raise SystemExit("Transcript required / צריך תמלול")
     dur = duration_of(s / "mic.wav")
+    # What was trimmed off the start and the end is not part of the video: do not analyse it or pick clips from it.
+    first, last = _num(edit.get("trim_start"), 0.0) or 0.0, _num(edit.get("trim_end")) or dur
+    segments = [sg for sg in segments if sg["end"] > first and sg["start"] < last] or segments
     data = director_analysis(segments, provider, edit["lang"], clips_only, instruction)
     latest = load_edit(s)
     he = edit["lang"] == "he"
@@ -1397,7 +1518,23 @@ def mix_sfx(graph, audio_map, events, work, max_events=24):
                         "alimiter=limit=0.95:level=0:latency=1")
 
 
+def with_retry(what, work, attempts=2):
+    """Runs one stage again if it fails for a passing reason (the video encoder was busy, a process was killed)."""
+    for attempt in range(1, attempts + 1):
+        try:
+            return work()
+        except (SystemExit, OSError, subprocess.SubprocessError) as exc:
+            if CANCELLED.is_set() or attempt == attempts or getattr(exc, "errno", None) == errno.ENOSPC:
+                raise
+            log(f"WARNING: {what} failed, trying again ({exc})")
+            CANCELLED.wait(RETRY_PAUSE)
+
+
 def render(s: Path, edit: dict):
+    with_retry("the video export", lambda: render_once(s, edit))
+
+
+def render_once(s: Path, edit: dict):
     with tempfile.TemporaryDirectory(dir=s, prefix=".render-") as directory:
         render_session(s, edit, Path(directory))
 
@@ -1643,6 +1780,7 @@ def render_clips(s, edit, clip_id=None):
     dur = duration_of(audio)
     segments = load_segments(s)
     (s / "clips").mkdir(exist_ok=True)
+    failures = []
     for clip in targets:
         cid = clip.get("id")
         if not isinstance(cid, str) or not re.fullmatch(r"[\w-]{1,100}", cid):
@@ -1657,8 +1795,20 @@ def render_clips(s, edit, clip_id=None):
             raise SystemExit(f"No footage remains in {cid} after cuts")
         relative = f"clips/{cid}.mp4"
         log(f"STEP rendering {cid}")
-        with tempfile.TemporaryDirectory(dir=s, prefix=".clip-") as directory:
-            render_clip(s, edit, clip, audio, segments, keep, fps, Path(directory), s / relative)
+
+        def work():
+            with tempfile.TemporaryDirectory(dir=s, prefix=".clip-") as directory:
+                render_clip(s, edit, clip, audio, segments, keep, fps, Path(directory), s / relative)
+
+        try:
+            with_retry(f"clip {cid}", work)
+        except (SystemExit, OSError, subprocess.SubprocessError) as exc:
+            if CANCELLED.is_set():
+                raise
+            # The other clips do not depend on this one.
+            log(f"WARNING: clip {cid} was not exported ({exc})")
+            failures.append(cid)
+            continue
         latest = load_edit(s)
         for current in latest["clips"]:
             if current == clip:
@@ -1667,6 +1817,8 @@ def render_clips(s, edit, clip_id=None):
                 clip["output_file"] = relative
                 break
         log(f"CLIP_READY {cid} -> {relative}")
+    if failures:
+        raise EngineError(f"Clips not exported / קליפים שלא יוצאו: {', '.join(failures)}. The other clips are ready.")
 
 
 def stale_temp_cleanup(s: Path, max_age=12 * 3600):
@@ -1703,6 +1855,7 @@ def session_lock(s: Path):
 
 
 def _terminate(signum, _frame):
+    CANCELLED.set()
     # Raising here unwinds through subprocess.run, which kills the running ffmpeg/whisper child,
     # and through the TemporaryDirectory blocks, which delete the work folders.
     raise EngineError(f"Cancelled (signal {signum}) / בוטל")
@@ -1763,7 +1916,7 @@ def run_command(a, s: Path):
     provider = a.provider or edit["ai_provider"]
     if provider not in PROVIDERS:
         raise SystemExit(f"Unknown AI provider: {provider}")
-    if a.cmd == "enhance" or (a.cmd in ("all", "director_all") and edit["enhance"]):
+    if a.cmd == "enhance" or (a.cmd in ("all", "director_all") and edit["enhance"] and not is_clean(s)):
         enhance(s)
     if a.cmd == "transcribe" or (a.cmd in ("claude", "ai_edit", "ai_animate", "ai_director", "ai_clips") and not load_segments(s)) or (a.cmd == "director_all" and not load_segments(s)) or (a.cmd == "all" and (edit["captions"] or edit["claude_auto"] or edit["voice_commands"])
                                   and not (s / "segments.json").exists()):
@@ -1785,7 +1938,9 @@ def run_command(a, s: Path):
         # moments of real transcript, so the user still gets 3 Reels and 3 Stories.
         try:
             ai_director(s, edit, a.instruction, provider)
-        except EngineError as exc:
+        except (SystemExit, OSError, subprocess.SubprocessError) as exc:
+            if CANCELLED.is_set():
+                raise
             log(f"WARNING: AI director skipped ({exc}). Sign in under Settings > AI accounts to also remove stumbles and pick the best moments.")
             latest = load_edit(s)
             latest["clips"] = choose_clips([], load_segments(s), duration_of(s / "mic.wav"), latest, s)
@@ -1797,13 +1952,23 @@ def run_command(a, s: Path):
         render(s, edit)
     if a.cmd == "export_audio":
         export_audio(s, edit, a.title.strip()[:200] or None, a.mono)
+    clip_problem = None
     if a.cmd in ("render_clips", "director_all"):
-        render_clips(s, edit, a.clip_id if a.cmd == "render_clips" else None)
+        try:
+            render_clips(s, edit, a.clip_id if a.cmd == "render_clips" else None)
+        except (SystemExit, OSError, subprocess.SubprocessError) as exc:
+            if a.cmd == "render_clips" or CANCELLED.is_set():
+                raise
+            clip_problem = exc   # the podcast below is still worth making
     if a.cmd == "director_all":
         try:   # the full package also includes the podcast audio (mp3)
             export_audio(s, edit, None, False)
         except (EngineError, SystemExit) as exc:
+            if CANCELLED.is_set():
+                raise
             log(f"WARNING: podcast audio was not exported ({exc})")
+    if clip_problem:
+        raise clip_problem
 
 
 if __name__ == "__main__":

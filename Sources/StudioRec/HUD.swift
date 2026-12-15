@@ -71,7 +71,7 @@ private struct HUDHeight: PreferenceKey {
 @MainActor
 struct RecordingHUD: View {
     @ObservedObject var recorder: Recorder
-    @ObservedObject var mic: MicMonitor
+    let mic: MicMonitor   // observed only by HUDLevelMeter: it changes ten times a second
 
     @AppStorage("uiLang") private var uiLang = "he"
     @AppStorage("hudPanelOpacity") private var hudOpacity: Double = 0.90
@@ -100,6 +100,11 @@ struct RecordingHUD: View {
                 if recorder.showPrompter && !recorder.script.isEmpty { prompterControls }
             }
 
+            if let warning = recorder.captureWarning {
+                Label(warning, systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Theme.danger)
+            }
             if let flash = recorder.flash {
                 Text(flash)
                     .font(.caption.weight(.semibold))
@@ -199,7 +204,7 @@ struct RecordingHUD: View {
                 .font(Theme.Typo.timer(19))
                 .foregroundStyle(recorder.isPaused ? Theme.warning : .white)
             VStack(alignment: .leading, spacing: 3) {
-                LevelMeter(level: mic.level).frame(width: 86, height: 6)
+                HUDLevelMeter(mic: mic).frame(width: 86, height: 6)
                 Text(micLabel)
                     .font(.system(size: 10, weight: .medium))
                     .foregroundStyle(recorder.isCapturingMicAudio ? Theme.success : Color.secondary)
@@ -242,7 +247,7 @@ struct RecordingHUD: View {
             Text(timeString(recorder.elapsed))
                 .font(Theme.Typo.timer(16))
                 .foregroundStyle(recorder.isPaused ? Theme.warning : .white)
-            LevelMeter(level: mic.level)
+            HUDLevelMeter(mic: mic)
                 .frame(width: 54, height: 5)
             invisibleBadge(compact: true)
 
@@ -451,14 +456,14 @@ struct RecordingHUD: View {
 
     private var prompterControls: some View {
         VStack(spacing: 7) {
-            Teleprompter(text: recorder.script, offset: recorder.prompterOffset, fontSize: recorder.prompterFontSize)
+            ScrollingTeleprompter(scroll: recorder.prompterScroll, text: recorder.script, fontSize: recorder.prompterFontSize)
                 .frame(height: 150)
             HStack(spacing: 12) {
                 hudButton(recorder.prompterRunning ? "pause.circle" : "play.circle",
                           recorder.prompterRunning ? t("השהה גלילה", "Pause scrolling") : t("הפעל גלילה", "Start scrolling")) {
                     recorder.prompterRunning.toggle()
                 }
-                hudButton("backward.end", t("לתחילת התסריט", "Return to script start")) { recorder.prompterOffset = 0 }
+                hudButton("backward.end", t("לתחילת התסריט", "Return to script start")) { recorder.prompterScroll.offset = 0 }
                 Slider(value: $recorder.prompterSpeed, in: 0.2...4) {
                     Text(t("מהירות גלילה", "Scroll speed"))
                 }
@@ -514,6 +519,24 @@ struct RecordingHUD: View {
             .overlay { RoundedRectangle(cornerRadius: Theme.Radius.sm, style: .continuous).strokeBorder(.white.opacity(0.08), lineWidth: 0.5) }
             .foregroundStyle(tint == .white ? Color.white.opacity(0.85) : tint)
     }
+}
+
+private struct HUDLevelMeter: View {
+    @ObservedObject var mic: MicMonitor
+    var body: some View { LevelMeter(level: mic.level) }
+}
+
+/// The scroll position moves five times a second, so only the prompter itself observes it.
+@MainActor
+final class PrompterScroll: ObservableObject {
+    @Published var offset: CGFloat = 0
+}
+
+private struct ScrollingTeleprompter: View {
+    @ObservedObject var scroll: PrompterScroll
+    let text: String
+    let fontSize: CGFloat
+    var body: some View { Teleprompter(text: text, offset: scroll.offset, fontSize: fontSize) }
 }
 
 struct Teleprompter: View {

@@ -378,6 +378,21 @@ class PrepareAndTranscribe(unittest.TestCase):
         self.assertEqual(S.run_engine("prepare", session).returncode, 0)
         self.assertEqual((session / "edit.json").read_bytes(), before)
 
+    def test_prepare_keeps_tracks_in_sync_after_a_capture_failure(self):
+        """Part 1: the screen died a second early. Part 2: the camera is missing and the sound is short."""
+        session = ROOT / "recovered"
+        session.mkdir()
+        video = ["-c:v", "libx264", "-pix_fmt", "yuv420p"]
+        for name, length in (("screen_001", 2), ("camera_001", 3), ("screen_002", 2), ("screen_003", 2), ("camera_003", 2)):
+            S.ffmpeg("-f", "lavfi", "-i", f"testsrc2=s=320x180:r=30:d={length}", *video, session / f"{name}.mov")
+        for name, length in (("mic_001", 3), ("mic_002", 1), ("mic_003", 2)):
+            S.ffmpeg("-f", "lavfi", "-i", f"sine=f=320:r=48000:d={length}", "-c:a", "pcm_s24le", session / f"{name}.wav")
+        result = S.run_engine("prepare", session)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for name in ("mic.wav", "screen.mov", "camera.mov"):
+            _, _, fmt = S.streams(session / name)
+            self.assertAlmostEqual(float(fmt["duration"]), 7.0, delta=0.1, msg=name)
+
     def fake_whisper(self, directory, fail=False):
         script = directory / "whisper-cli"
         payload = {"transcription": [{"text": " שלום StudioRec 2026 ", "offsets": {"from": 200, "to": 1800}},

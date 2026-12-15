@@ -48,6 +48,9 @@ final class LiveCameraPipeline: NSObject, ObservableObject {
         worker.onPreview = { [weak self] image, generation in
             guard let self, self.generation == generation else { return }
             self.previewImage = image
+#if SOAK
+            if SoakFaults.oldBehaviour { self.objectWillChange.send() }
+#endif
         }
         worker.onSessionFailure = { [weak self] generation in
             guard let self, self.generation == generation, !self.recording else { return }
@@ -68,7 +71,11 @@ final class LiveCameraPipeline: NSObject, ObservableObject {
         previewImage = nil
         isRunning = false
         previewRequest = Task {
+#if SOAK
+            let allowed = true
+#else
             let allowed = await AVCaptureDevice.requestAccess(for: .video)
+#endif
             guard !Task.isCancelled, self.generation == generation else { return }
             do {
                 guard allowed else { throw captureError(tr("אין הרשאת מצלמה", "Camera access is denied")) }
@@ -134,13 +141,25 @@ final class LiveCameraPipeline: NSObject, ObservableObject {
 
     func finishRecording() async -> Error? {
         guard recording else { return nil }
-        let result = await withCheckedContinuation { continuation in
-            worker.queue.async { [worker] in
-                worker.finishRecording { continuation.resume(returning: $0) }
-            }
-        }
+        let result = await finishing("camera", within: 60, closeRecording)
         recording = false
         return result
+    }
+
+    /// Closes the camera file from any thread; used directly only when the app is frozen.
+    nonisolated var closeRecording: @Sendable () async -> Error? {
+        { [worker] in
+            await withCheckedContinuation { continuation in
+                worker.queue.async { worker.finishRecording { continuation.resume(returning: $0) } }
+            }
+        }
+    }
+
+    /// The camera went silent (true) or is back (false) during a recording.
+    var onStall: (@MainActor (Bool) -> Void)? { didSet { let value = onStall; worker.queue.async { [worker] in worker.onStall = value } } }
+    /// The camera file can no longer be written.
+    var onRecordingFailure: (@MainActor (Error) -> Void)? {
+        didSet { let value = onRecordingFailure; worker.queue.async { [worker] in worker.onRecordingFailure = value } }
     }
 }
 
@@ -198,6 +217,8 @@ private final class CameraCapture: NSObject, AVCaptureVideoDataOutputSampleBuffe
     var background = BackgroundConfig()
     var onPreview: (@MainActor (CGImage, Int) -> Void)?
     var onSessionFailure: (@MainActor (Int) -> Void)?
+    var onStall: (@MainActor (Bool) -> Void)?
+    var onRecordingFailure: (@MainActor (Error) -> Void)?
 
     private let compositor = CameraBackgroundCompositor()
     private let previewSlot = DispatchSemaphore(value: 1)
@@ -212,9 +233,18 @@ private final class CameraCapture: NSObject, AVCaptureVideoDataOutputSampleBuffe
     private var movie: CaptureMovieWriter?
     private var recordingError: Error?
     private var movieSize: (width: Int, height: Int)?
+    private var recordingDevice: String?
+    private var stallTimer: DispatchSourceTimer?
+    private var lastFrameTime: UInt64 = 0
+    private var lastRestart: UInt64 = 0
+    private var stalled = false
 
     func start(deviceID: String, generation: Int) throws {
         self.generation = generation
+#if SOAK
+        startFake(deviceID)
+        return
+#else
         if self.deviceID == deviceID, session?.isRunning == true { return }
         stop()
         guard let device = captureDevice(id: deviceID, mediaType: .video) else {
@@ -259,7 +289,28 @@ private final class CameraCapture: NSObject, AVCaptureVideoDataOutputSampleBuffe
         self.session = session
         activeOutput = output
         self.deviceID = deviceID
+#endif
     }
+
+#if SOAK
+    private var fakeTimer: DispatchSourceTimer?
+    private let fakePicture = SoakPicture(width: 1920, height: 1080)
+
+    private func startFake(_ deviceID: String) {
+        self.deviceID = deviceID
+        guard fakeTimer == nil else { return }
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now(), repeating: 1.0 / 30)
+        timer.setEventHandler { [weak self] in
+            guard let self, let pixels = self.fakePicture.next() else { return }
+            autoreleasepool {
+                self.process(pixels, pts: CMClockGetTime(CMClockGetHostTimeClock()), duration: CMTime(value: 1, timescale: 30))
+            }
+        }
+        timer.resume()
+        fakeTimer = timer
+    }
+#endif
 
     private var runtimeObserver: NSObjectProtocol?
     private static let mediaServicesWereReset = -11819   // AVErrorMediaServicesWereReset
@@ -279,9 +330,9 @@ private final class CameraCapture: NSObject, AVCaptureVideoDataOutputSampleBuffe
                     if session.isRunning { return }
                 }
                 if self.timeline != nil {
-                    if self.recordingError == nil {
-                        self.recordingError = error ?? captureError(tr("המצלמה נותקה", "The camera stopped unexpectedly"))
-                    }
+                    // Not the end of the recording: `checkStall` opens the camera again.
+                    SafetyLog.write("camera error: \(error?.localizedDescription ?? "unknown")")
+                    self.lastFrameTime = 0
                 } else {
                     let generation = self.generation
                     DispatchQueue.main.async { [onSessionFailure = self.onSessionFailure] in onSessionFailure?(generation) }
@@ -302,9 +353,11 @@ private final class CameraCapture: NSObject, AVCaptureVideoDataOutputSampleBuffe
     }
 
     func startRecording(to url: URL, timeline: CaptureTimeline) throws {
+#if !SOAK
         guard session?.isRunning == true else {
             throw captureError(tr("המצלמה לא הופעלה", "The camera did not start"))
         }
+#endif
         guard !FileManager.default.fileExists(atPath: url.path) else {
             throw CocoaError(.fileWriteFileExists)
         }
@@ -312,9 +365,49 @@ private final class CameraCapture: NSObject, AVCaptureVideoDataOutputSampleBuffe
         recordingURL = url
         recordingError = nil
         movieSize = nil
+        recordingDevice = deviceID
+        stalled = false
+        lastFrameTime = DispatchTime.now().uptimeNanoseconds
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + 1, repeating: 1)
+        timer.setEventHandler { [weak self] in self?.checkStall() }
+        timer.resume()
+        stallTimer = timer
+    }
+
+    /// Runs every second while recording. A camera that stopped (unplugged, taken by another app, USB hiccup) holds its
+    /// last picture in the movie and is opened again for as long as it takes, so the track stays in sync with the rest.
+    private func checkStall() {
+        let now = DispatchTime.now().uptimeNanoseconds
+        guard timeline != nil, recordingError == nil, now - min(now, lastFrameTime) > 4_000_000_000 else { return }
+        if !stalled {
+            stalled = true
+            SafetyLog.write("camera stopped delivering frames")
+            DispatchQueue.main.async { [onStall] in onStall?(true) }
+        }
+        do {
+            try movie?.repeatFrame(at: CMClockGetTime(CMClockGetHostTimeClock()))
+        } catch {
+            fail(error)
+            return
+        }
+        guard let recordingDevice, now - lastRestart > 8_000_000_000 else { return }
+        lastRestart = now
+        let generation = generation
+        stop()
+        try? start(deviceID: recordingDevice, generation: generation)
+    }
+
+    private func fail(_ error: Error) {
+        guard recordingError == nil else { return }
+        recordingError = error
+        SafetyLog.write("camera file failed: \(error.localizedDescription)")
+        DispatchQueue.main.async { [onRecordingFailure] in onRecordingFailure?(error) }
     }
 
     func finishRecording(completion: @escaping (Error?) -> Void) {
+        stallTimer?.cancel()
+        stallTimer = nil
         let writer = movie
         let error = recordingError
         timeline?.close()
@@ -339,9 +432,25 @@ private final class CameraCapture: NSObject, AVCaptureVideoDataOutputSampleBuffe
                        from connection: AVCaptureConnection) {
         autoreleasepool {
             guard output === activeOutput, let pixels = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+            process(pixels, pts: hostTime(of: sampleBuffer, from: session?.synchronizationClock),
+                    duration: CMSampleBufferGetDuration(sampleBuffer))
+        }
+    }
+
+    private func process(_ pixels: CVPixelBuffer, pts: CMTime, duration: CMTime) {
+        do {
+#if SOAK
+            if SoakFaults.cameraIsDown { return }
+#endif
             let now = DispatchTime.now().uptimeNanoseconds
-            let shouldPreview = now - lastPreviewTime >= 20_000_000 && previewSlot.wait(timeout: .now()) == .success
-            let pts = hostTime(of: sampleBuffer, from: session?.synchronizationClock)
+            lastFrameTime = now
+            if stalled {
+                stalled = false
+                SafetyLog.write("camera is back")
+                DispatchQueue.main.async { [onStall] in onStall?(false) }
+            }
+            let shouldPreview = now - lastPreviewTime >= 20_000_000 && !MainThreadWatch.shared.isOverloaded
+                && previewSlot.wait(timeout: .now()) == .success
             let origin = timeline?.origin(for: .camera, at: pts)
             let width = CVPixelBufferGetWidth(pixels)
             let height = CVPixelBufferGetHeight(pixels)
@@ -362,7 +471,6 @@ private final class CameraCapture: NSObject, AVCaptureVideoDataOutputSampleBuffe
                                                        bitRate: 14_000_000, systemAudio: false)
                         movieSize = (width, height)
                     }
-                    let duration = CMSampleBufferGetDuration(sampleBuffer)
                     try movie?.appendVideo(at: pts, origin: origin, duration: duration) { pool in
                         if background.mode == .none, !mirrorInSoftware { return pixels }
                         var destination: CVPixelBuffer?
@@ -374,7 +482,7 @@ private final class CameraCapture: NSObject, AVCaptureVideoDataOutputSampleBuffe
                         return destination
                     }
                 } catch {
-                    recordingError = error
+                    fail(error)
                 }
             }
             if shouldPreview {

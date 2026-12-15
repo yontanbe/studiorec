@@ -25,6 +25,9 @@ struct StudioRecApp: App {
                 .onAppear { DebugSnapshot.runIfRequested(recorder: recorder, library: library) }
                 .onAppear {
                     recorder.mic = mic
+#if SOAK
+                    SoakRunner.start(recorder: recorder)
+#endif
                 }
                 .task {
                     recorder.mic = mic
@@ -105,6 +108,38 @@ struct MenuContent: View {
     }
 }
 
+/// What the main window shows during a recording. The full record screen is expensive to lay out, and keeping it alive
+/// behind the recording is what starved the Stop button, so it is not on screen at all until the recording ends.
+private struct RecordingInProgressView: View {
+    @EnvironmentObject var recorder: Recorder
+
+    var body: some View {
+        VStack(spacing: Theme.Space.lg) {
+            SRRecIndicator(isPaused: recorder.isPaused, timeText: timeString(recorder.elapsed))
+            if let warning = recorder.captureWarning {
+                Text(warning).font(Theme.Typo.body).foregroundStyle(Theme.warning)
+            }
+            HStack(spacing: Theme.Space.sm) {
+                Button { Task { await recorder.togglePause() } } label: {
+                    Label(recorder.isPaused ? tr("המשך", "Resume") : tr("השהה", "Pause"),
+                          systemImage: recorder.isPaused ? "play.fill" : "pause.fill")
+                }
+                .buttonStyle(.srSecondary)
+                .disabled(recorder.transitioning)
+                Button { Task { await recorder.stop() } } label: {
+                    Label(tr("עצור", "Stop"), systemImage: "stop.fill")
+                }
+                .buttonStyle(.srDestructive)
+                .keyboardShortcut("r", modifiers: [.command, .shift])
+            }
+            Text(tr("ההקלטה נשמרת לדיסק כל הזמן.", "The recording is saved to disk all the time."))
+                .font(Theme.Typo.caption)
+                .foregroundStyle(Theme.textTertiary)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
 struct ContentView: View {
     @EnvironmentObject var library: Library
     @EnvironmentObject var recorder: Recorder
@@ -114,6 +149,15 @@ struct ContentView: View {
     @State private var selection: String? = "record"
     @State private var showAIAuth = false
     @FocusState private var sidebarFocused: Bool
+
+    /// Only the long-recording test turns this on, to measure what the old arrangement cost.
+    private var keepsRecordScreen: Bool {
+#if SOAK
+        SoakFaults.oldBehaviour
+#else
+        false
+#endif
+    }
 
     /// Arrow-key navigation: moves selection through "New recording" and the visible recordings.
     private func moveSelection(_ delta: Int) {
@@ -306,7 +350,9 @@ struct ContentView: View {
                 .ignoresSafeArea(.container, edges: .top)
 
             Group {
-            if let sel = selection, sel != "record", let s = library.sessions.first(where: { $0.id == sel }) {
+            if recorder.isRecording, !keepsRecordScreen {
+                RecordingInProgressView()
+            } else if let sel = selection, sel != "record", let s = library.sessions.first(where: { $0.id == sel }) {
                 // .id כולל את השפה: מסכי הפירוט אינם צופים ב-uiLang בעצמם, ולכן נבנים מחדש בהחלפה.
                 // (ה-id לא על השורש, כדי שה-Picker וה-NavigationSplitView לא יושמדו תוך כדי האירוע.)
                 EditorView(session: s).id("\(s.id)|\(uiLang)")

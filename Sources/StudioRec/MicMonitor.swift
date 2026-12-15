@@ -101,7 +101,7 @@ final class MicrophoneCapture: NSObject, AVCaptureAudioDataOutputSampleBufferDel
     private let timeline: CaptureTimeline?
     private let recordingURL: URL?
     private let format = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1)!
-    private var file: AVAudioFile?
+    private var file: WaveWriter?
     private var audioBuffer: AVAudioPCMBuffer?
     private var writtenFrames: Int64 = 0
     private var hasRecordedAudio = false
@@ -110,15 +110,35 @@ final class MicrophoneCapture: NSObject, AVCaptureAudioDataOutputSampleBufferDel
     private var runtimeObserver: NSObjectProtocol?
     private static let mediaServicesWereReset = -11819   // AVErrorMediaServicesWereReset
     private let queue: DispatchQueue
+    private let requestedDevice: String
+    private var stallTimer: DispatchSourceTimer?
+    private var lastBufferTime: UInt64 = 0
+    private var lastRestart: UInt64 = 0
+    private var stalled = false
+    /// True when the sound stops arriving, false when it is back. Called on the main thread.
+    var onStall: (@MainActor (Bool) -> Void)?
+    /// The file can no longer be written. Called on the main thread.
+    var onFailure: (@MainActor (Error) -> Void)?
     let deviceName: String
 
     init(deviceID: String, queue: DispatchQueue, url: URL? = nil, timeline: CaptureTimeline? = nil,
          meter: @escaping @MainActor (Float) -> Void) throws {
+#if SOAK
+        deviceName = "Test microphone"
+        self.queue = queue
+        requestedDevice = ""
+        self.timeline = timeline
+        recordingURL = url
+        self.meter = meter
+        super.init()
+        if let url { file = try WaveWriter(url: url, sampleRate: Int(Self.sampleRate)) }
+#else
         guard let device = captureDevice(id: deviceID, mediaType: .audio) else {
             throw captureError(tr("לא נמצא מיקרופון", "No microphone found"))
         }
         deviceName = device.localizedName
         self.queue = queue
+        requestedDevice = device.uniqueID
         self.timeline = timeline
         recordingURL = url
         self.meter = meter
@@ -143,7 +163,7 @@ final class MicrophoneCapture: NSObject, AVCaptureAudioDataOutputSampleBufferDel
         ]
         output.setSampleBufferDelegate(self, queue: queue)
         if url != nil {
-            // A device that disappears mid-recording is reported once, when the recording is finalised.
+            // A device that disappears mid-recording is reopened by `checkStall`; the gap is written as silence.
             runtimeObserver = NotificationCenter.default.addObserver(
                 forName: .AVCaptureSessionRuntimeError, object: session, queue: nil
             ) { [weak self] note in
@@ -155,22 +175,15 @@ final class MicrophoneCapture: NSObject, AVCaptureAudioDataOutputSampleBufferDel
                         self.session.startRunning()
                         if self.session.isRunning { return }
                     }
-                    guard self.failure == nil else { return }
-                    self.failure = error ?? captureError(tr("המיקרופון נותק", "The microphone stopped unexpectedly"))
+                    SafetyLog.write("microphone error: \(error?.localizedDescription ?? "unknown")")
+                    self.lastBufferTime = 0
                 }
             }
         }
         if let url {
-            file = try AVAudioFile(forWriting: url, settings: [
-                AVFormatIDKey: kAudioFormatLinearPCM,
-                AVSampleRateKey: Self.sampleRate,
-                AVNumberOfChannelsKey: 1,
-                AVLinearPCMBitDepthKey: 24,
-                AVLinearPCMIsFloatKey: false,
-                AVLinearPCMIsBigEndianKey: false,
-                AVLinearPCMIsNonInterleaved: false
-            ])
+            file = try WaveWriter(url: url, sampleRate: Int(Self.sampleRate))
         }
+#endif
     }
 
     deinit {
@@ -178,13 +191,77 @@ final class MicrophoneCapture: NSObject, AVCaptureAudioDataOutputSampleBufferDel
     }
 
     func start() throws {
+#if SOAK
+        startFake()
+#else
         session.startRunning()
         guard session.isRunning else {
             throw captureError(tr("המיקרופון לא הופעל", "The microphone did not start"))
         }
+#endif
+        guard recordingURL != nil else { return }
+        lastBufferTime = DispatchTime.now().uptimeNanoseconds
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + 1, repeating: 1)
+        timer.setEventHandler { [weak self] in self?.checkStall() }
+        timer.resume()
+        stallTimer = timer
     }
 
+    /// Runs every second while recording. A microphone that went quiet (unplugged, USB hiccup) is opened again, for as
+    /// long as it takes, into the same file.
+    private func checkStall() {
+        let now = DispatchTime.now().uptimeNanoseconds
+        guard failure == nil, now - min(now, lastBufferTime) > 3_000_000_000 else { return }
+        if !stalled {
+            stalled = true
+            SafetyLog.write("microphone stopped delivering sound")
+            DispatchQueue.main.async { [onStall] in onStall?(true) }
+        }
+        guard now - lastRestart > 6_000_000_000 else { return }
+        lastRestart = now
+        session.stopRunning()
+        guard let device = AVCaptureDevice(uniqueID: requestedDevice),
+              let input = try? AVCaptureDeviceInput(device: device) else { return }
+        session.beginConfiguration()
+        for old in session.inputs { session.removeInput(old) }
+        if session.canAddInput(input) { session.addInput(input) }
+        session.commitConfiguration()
+        session.startRunning()
+    }
+
+#if SOAK
+    private var fakeTimer: DispatchSourceTimer?
+
+    /// A 220 Hz tone, 1024 samples at a time, on the real clock.
+    private func startFake() {
+        let start = CMClockGetTime(CMClockGetHostTimeClock())
+        var sent: Int64 = 0
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now(), repeating: 0.01)
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            let due = Int64((CMClockGetTime(CMClockGetHostTimeClock()) - start).seconds * Self.sampleRate)
+            while sent + 1024 <= due {
+                let buffer = AVAudioPCMBuffer(pcmFormat: self.format, frameCapacity: 1024)!
+                buffer.frameLength = 1024
+                for i in 0..<1024 { buffer.floatChannelData![0][i] = 0.3 * sinf(Float((sent + Int64(i)) % 2400) * 2 * .pi * 220 / 48_000) }
+                let pts = start + CMTime(value: sent, timescale: 48_000)
+                sent += 1024
+                self.process(buffer, pts: pts)
+            }
+        }
+        timer.resume()
+        fakeTimer = timer
+    }
+#endif
+
     func stop() {
+#if SOAK
+        fakeTimer?.cancel()
+#endif
+        stallTimer?.cancel()
+        stallTimer = nil
         session.stopRunning()
     }
 
@@ -212,19 +289,33 @@ final class MicrophoneCapture: NSObject, AVCaptureAudioDataOutputSampleBufferDel
         if audioBuffer == nil || Int(audioBuffer!.frameCapacity) < count {
             audioBuffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(count))
         }
-        guard let audioBuffer, let samples = audioBuffer.floatChannelData?[0] else { return }
+        guard let audioBuffer else { return }
         audioBuffer.frameLength = AVAudioFrameCount(count)
         guard CMSampleBufferCopyPCMDataIntoAudioBufferList(sampleBuffer, at: 0, frameCount: Int32(count),
                                                           into: audioBuffer.mutableAudioBufferList) == noErr else { return }
+        process(audioBuffer, pts: hostTime(of: sampleBuffer, from: session.synchronizationClock))
+    }
+
+    private func process(_ audioBuffer: AVAudioPCMBuffer, pts: CMTime) {
+        guard let samples = audioBuffer.floatChannelData?[0] else { return }
+#if SOAK
+        if SoakFaults.microphoneIsDown { return }
+#endif
+        lastBufferTime = DispatchTime.now().uptimeNanoseconds
+        if stalled {
+            stalled = false
+            SafetyLog.write("microphone is back")
+            DispatchQueue.main.async { [onStall] in onStall?(false) }
+        }
 
         if let file, let timeline, failure == nil {
-            let pts = hostTime(of: sampleBuffer, from: session.synchronizationClock)
             guard let origin = timeline.origin(for: .mic, at: pts) else { return }
             do {
                 let start = Int64(((pts - origin).seconds * Self.sampleRate).rounded())
                 guard try append(audioBuffer, at: start, limit: timeline.duration, to: file) else { return }
             } catch {
                 failure = error
+                DispatchQueue.main.async { [onFailure] in onFailure?(error) }
                 return
             }
         } else if recordingURL != nil {
@@ -238,7 +329,7 @@ final class MicrophoneCapture: NSObject, AVCaptureAudioDataOutputSampleBufferDel
     }
 
     private func append(_ buffer: AVAudioPCMBuffer, at timestamp: Int64, limit: TimeInterval?,
-                        to file: AVAudioFile) throws -> Bool {
+                        to file: WaveWriter) throws -> Bool {
         // Ignore sub-millisecond timestamp jitter while keeping actual capture gaps in sync.
         let start = writtenFrames > 0 && abs(timestamp - writtenFrames) < 48 ? writtenFrames : timestamp
         let offset = max(0, writtenFrames - start)
@@ -251,27 +342,28 @@ final class MicrophoneCapture: NSObject, AVCaptureAudioDataOutputSampleBufferDel
             memmove(data, data.advanced(by: Int(offset)), Int(frames) * MemoryLayout<Float>.stride)
         }
         buffer.frameLength = AVAudioFrameCount(frames)
-        try file.write(from: buffer)
+        guard let samples = buffer.floatChannelData?[0] else { return false }
+        try file.write(samples, count: Int(frames))
         writtenFrames += frames
         hasRecordedAudio = true
         return true
     }
 
-    private func appendSilence(upTo frame: Int64, to file: AVAudioFile) throws {
+    private func appendSilence(upTo frame: Int64, to file: WaveWriter) throws {
         guard frame > writtenFrames,
               let silence = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 4096),
               let data = silence.floatChannelData?[0] else { return }
         memset(data, 0, Int(silence.frameCapacity) * MemoryLayout<Float>.stride)
         while writtenFrames < frame {
             silence.frameLength = AVAudioFrameCount(min(frame - writtenFrames, Int64(silence.frameCapacity)))
-            try file.write(from: silence)
+            try file.write(data, count: Int(silence.frameLength))
             writtenFrames += Int64(silence.frameLength)
         }
     }
 
     private func publishLevel(_ db: Float) {
         let now = DispatchTime.now().uptimeNanoseconds
-        guard now - lastMeterTime >= 100_000_000, levelSlot.wait(timeout: .now()) == .success else { return }
+        guard now - lastMeterTime >= 100_000_000, !MainThreadWatch.shared.isOverloaded, levelSlot.wait(timeout: .now()) == .success else { return }
         lastMeterTime = now
         DispatchQueue.main.async { [meter, levelSlot] in
             meter(db)

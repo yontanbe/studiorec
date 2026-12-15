@@ -72,6 +72,8 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - name: Build
         run: swift build -c release -Xswiftc -warnings-as-errors
+      - name: Recording file writer (crash-readable, over 4 GB)
+        run: bash tests/test_recording_safety.sh
 
   secrets:
     name: secret scan (gitleaks)

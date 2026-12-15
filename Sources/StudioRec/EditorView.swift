@@ -293,6 +293,10 @@ struct EditorView: View {
                 )
             }
         }
+        .onChange(of: engine.detail) { _, _ in
+            // The transcript is ready long before the export ends: show it as soon as it is on disk.
+            if loaded, engine.running, segments.isEmpty { segments = Segments.load(session) }
+        }
         .onDisappear { preview.pause() }
         .sheet(isPresented: $state.showAIAuth) {
             AIAuthSheet()
@@ -574,6 +578,22 @@ struct EditorView: View {
             if aiAuth.status(for: activeProvider).authenticated { edit.claudeAuto = true }
             saveAndRun("director_all", useEdit: true, provider: activeProvider)
         } label: {
+            // While a job runs the button says so itself: a button that only turns grey looks like a click that was lost.
+            if engine.running {
+                VStack(spacing: 5) {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text(tr("עובד על זה...", "Working on it...")).font(.headline)
+                        if let eta = engine.etaSeconds {
+                            Text(tr("נותרו ~\(durationLabel(eta))", "~\(durationLabel(eta)) left")).font(.callout.monospacedDigit())
+                        }
+                    }
+                    Text(engine.detail.isEmpty ? engine.step : engine.detail).font(.caption).lineLimit(1)
+                    ProgressView(value: engine.progress)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 4)
+            } else {
             VStack(spacing: 3) {
                 Label(tr("עשה הכל בלחיצה אחת", "Do everything in one click"), systemImage: "wand.and.stars")
                     .font(.headline)
@@ -584,6 +604,7 @@ struct EditorView: View {
             }
             .frame(maxWidth: .infinity)
             .padding(.vertical, 4)
+            }
         }
         .buttonStyle(.sr(.primary, size: .regular))
         .disabled(engine.running)

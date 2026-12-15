@@ -43,17 +43,20 @@ final class Recorder: NSObject, ObservableObject {
     @Published var showPrompter = true
     @Published var prompterRunning = false
     @Published var prompterSpeed = 1.2
-    @Published var prompterOffset: CGFloat = 0
     @Published var prompterFontSize: CGFloat = 26
     @Published private(set) var transitioning = false
 
+    /// A problem that is happening right now (a camera that dropped out); stays on the panel until it is solved.
+    @Published private(set) var captureWarning: String?
+
+    let prompterScroll = PrompterScroll()
     let cameraPipeline = LiveCameraPipeline()
     weak var mic: MicMonitor?
 
     private let bubble = CameraBubble()
     private let hud = RecordingHUDPanel()
     private let micQueue = DispatchQueue(label: "studiorec.mic.recording", qos: .userInitiated)
-    private var screen: ScreenCaptureSegment?
+    private var screen: (any ScreenSegment)?
     private var microphone: MicrophoneCapture?
     private var timeline: CaptureTimeline?
     private var cameraRecording = false
@@ -74,10 +77,17 @@ final class Recorder: NSObject, ObservableObject {
     private var activity: NSObjectProtocol?
     private var tickCount = 0
     private var warnedLowDisk = false
+    private var recoveries: [Date] = []
+    private var pendingFailure: Error?
+    private var segmentOpenedAt: UInt64 = 0
+    private var stalledSources: Set<String> = []
     private var deviceRefresh: Task<Void, Never>?
     private let systemObservers = ObserverBag()
 
     static var rootDir: URL {
+#if SOAK
+        if let path = ProcessInfo.processInfo.environment["SOAK_ROOT"] { return URL(fileURLWithPath: path, isDirectory: true) }
+#endif
         let movies = FileManager.default.urls(for: .moviesDirectory, in: .userDomainMask).first
             ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Movies", isDirectory: true)
         return movies.appendingPathComponent("StudioRec", isDirectory: true)
@@ -88,6 +98,8 @@ final class Recorder: NSObject, ObservableObject {
         status = tr("מוכן להקלטה", "Ready to record")
         AppLifecycle.recorder = self
         cameraPipeline.background = liveBackground   // remembered from the last session
+        cameraPipeline.onStall = { [weak self] stalled in self?.sourceStalled("camera", stalled) }
+        cameraPipeline.onRecordingFailure = { [weak self] error in self?.handleCaptureFailure(error) }
         refreshDisplayInfos()
         observeSystemEvents()
     }
@@ -238,6 +250,7 @@ final class Recorder: NSObject, ObservableObject {
         activeLayout = layout
         if changed, isRecording {
             sceneChanges.append(SceneEvent(time: currentElapsed, layout: layout))
+            saveCheckpoint()
         }
         updateBubble()
         let preset = TemplatePreset.builtIn.first { $0.layout == layout }
@@ -260,6 +273,9 @@ final class Recorder: NSObject, ObservableObject {
         }
 
         // A device that vanished since the picker was filled is recorded around, not treated as a failure.
+#if SOAK
+        let hasCamera = true, hasMic = true
+#else
         let hasCamera = recordCamera && captureDevice(id: cameraID, mediaType: .video) != nil
         let hasMic = captureDevice(id: micID, mediaType: .audio) != nil
         await requestPermissions()
@@ -267,6 +283,7 @@ final class Recorder: NSObject, ObservableObject {
             status = message
             return
         }
+#endif
         // Stale display lists (a monitor unplugged since launch) are refreshed here, not discovered as an error mid-start.
         if recordScreen { await refreshDevices() }
 
@@ -298,8 +315,10 @@ final class Recorder: NSObject, ObservableObject {
             sceneChanges = activeLayout == initialPreset.layout ? [] : [SceneEvent(time: 0, layout: activeLayout)]
             captureIssues = []
             reportedIssues = []
-            prompterOffset = 0
+            prompterScroll.offset = 0
             tickCount = 0
+            recoveries = []
+            pendingFailure = nil
             warnedLowDisk = false
             if recordCamera, !hasCamera {
                 noteIssue(tr("לא נמצאה מצלמה. ההקלטה נעשית בלי מצלמה.", "No camera was found. Recording without it."))
@@ -315,9 +334,9 @@ final class Recorder: NSObject, ObservableObject {
             isPaused = false
             prompterRunning = !script.isEmpty
             status = tr("מקליט", "Recording")
-            // Keeps the Mac awake and the app out of App Nap / sudden termination while files are open.
+            // Keeps the Mac and its display awake (a sleeping display records as black) and the app out of App Nap / sudden termination while files are open.
             activity = ProcessInfo.processInfo.beginActivity(
-                options: [.userInitiated, .idleSystemSleepDisabled], reason: "StudioRec is recording")
+                options: [.userInitiated, .idleSystemSleepDisabled, .idleDisplaySleepDisabled], reason: "StudioRec is recording")
             let timer = Timer(timeInterval: 0.2, repeats: true) { [weak self] _ in
                 MainActor.assumeIsolated { self?.tick() }
             }
@@ -326,10 +345,15 @@ final class Recorder: NSObject, ObservableObject {
             updateBubble()
             hud.show(recorder: self, mic: mic)
             mainWindow()?.miniaturize(nil)
+            MainThreadWatch.shared.start()
+            saveCheckpoint()
             // A capture failure or stop request that arrived while the sources were starting.
             if stopRequested {
                 transitioning = false
                 await stop()
+            } else if let failure = pendingFailure {
+                transitioning = false
+                await recover(from: failure)
             }
         } catch {
             if let directory = sessionDir { try? FileManager.default.removeItem(at: directory) }
@@ -394,15 +418,77 @@ final class Recorder: NSObject, ObservableObject {
     /// Called on the main actor when ScreenCaptureKit or the screen writer fails mid-recording.
     private func handleCaptureFailure(_ error: Error) {
         guard isRecording || transitioning else { return }
-        let userStopped = (error as NSError).domain == SCStreamErrorDomain && (error as NSError).code == -3817
+        let ns = error as NSError
+        SafetyLog.write("capture failure: \(ns.domain) \(ns.code) \(ns.localizedDescription)")
+        let userStopped = ns.domain == SCStreamErrorDomain && ns.code == -3817
         if userStopped {
             showFlash(Self.friendlyMessage(for: error))
         } else {
             noteIssue(Self.friendlyMessage(for: error))
         }
-        // Save what was captured instead of leaving a half-dead recording running.
-        stopRequested = true
-        if isRecording, !transitioning { Task { await stop() } }
+        let diskFull = ns.domain == NSCocoaErrorDomain && ns.code == NSFileWriteOutOfSpaceError
+            || ns.domain == AVFoundationErrorDomain && ns.code == AVError.diskFull.rawValue
+        if userStopped || diskFull || !isRecording {
+            // Save what was captured instead of leaving a half-dead recording running.
+            stopRequested = true
+            if isRecording, !transitioning { Task { await stop() } }
+        } else if transitioning {
+            pendingFailure = error
+        } else {
+            Task { await recover(from: error) }
+        }
+    }
+
+    /// One of the files or the screen stream died, but the recording did not: close this part (everything in it is
+    /// kept) and go on in a new one. The engine joins the parts. Gives up, and saves, after five times in ten minutes.
+    private func recover(from error: Error) async {
+        guard isRecording, !isPaused, !transitioning else { return }
+        recoveries = recoveries.filter { Date().timeIntervalSince($0) < 600 } + [Date()]
+        guard recoveries.count <= 5 else { return await stop() }
+        transitioning = true
+        captureWarning = tr("תקלה בלכידה. ממשיך את ההקלטה בחלק חדש...", "A capture problem. Continuing in a new part...")
+        _ = await closeSegment()
+        pendingFailure = nil
+        var reopened = false
+        for attempt in 1...4 where !reopened && !stopRequested {
+            do {
+                try await startSegment()
+                reopened = true
+            } catch {
+                SafetyLog.write("reopening failed (\(attempt)): \(error.localizedDescription)")
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+            }
+        }
+        captureWarning = nil
+        transitioning = false
+        saveCheckpoint()
+        SafetyLog.write(reopened ? "recording continues in part \(segIndex)" : "could not continue, saving")
+        if !reopened || stopRequested { await stop() }
+        else if let failure = pendingFailure { await recover(from: failure) }
+    }
+
+    /// A camera or microphone stopped delivering (or came back). It is reopened in the background meanwhile.
+    private func sourceStalled(_ source: String, _ stalled: Bool) {
+        guard isRecording else { return }
+        if stalled {
+            stalledSources.insert(source)
+            captureIssues.append(source == "camera"
+                ? tr("המצלמה הפסיקה לשלוח תמונה לזמן מה", "The camera stopped sending a picture for a while")
+                : tr("המיקרופון הפסיק לשלוח קול לזמן מה", "The microphone stopped sending sound for a while"))
+        } else {
+            stalledSources.remove(source)
+        }
+        updateStallWarning()
+    }
+
+    private func updateStallWarning() {
+        if stalledSources.contains("mic") {
+            captureWarning = tr("אין קול מהמיקרופון! מנסה לחבר אותו מחדש", "No sound from the microphone! Reconnecting")
+        } else if stalledSources.contains("camera") {
+            captureWarning = tr("אין תמונה מהמצלמה. מנסה לחבר אותה מחדש", "No picture from the camera. Reconnecting")
+        } else {
+            captureWarning = nil
+        }
     }
 
     /// Records a problem once; repeats of the same text are ignored.
@@ -420,7 +506,9 @@ final class Recorder: NSObject, ObservableObject {
         status = tr("מושהה", "Paused")
         let errors = await closeSegment()
         noteCaptureIssues(errors)
+        pendingFailure = nil
         transitioning = false
+        saveCheckpoint()
         if stopRequested { await stop() }
     }
 
@@ -437,6 +525,7 @@ final class Recorder: NSObject, ObservableObject {
         }
         transitioning = false
         if stopRequested { await stop() }
+        else if let failure = pendingFailure { pendingFailure = nil; await recover(from: failure) }
     }
 
     func togglePause() async {
@@ -456,6 +545,8 @@ final class Recorder: NSObject, ObservableObject {
         transitioning = true
         stopRequested = false
         status = tr("שומר", "Saving")
+        showFlash(tr("עוצר ושומר...", "Stopping and saving..."))
+        SafetyLog.write("stop requested")
         timer?.invalidate()
         timer = nil
         prompterRunning = false
@@ -472,6 +563,7 @@ final class Recorder: NSObject, ObservableObject {
                 try finalizeFiles(in: directory)
                 if Self.hasMedia(in: directory) {
                     try writeMetadata(to: directory)
+                    RecordingCheckpoint.remove(from: directory)
                     saved = directory
                 } else {
                     try? FileManager.default.removeItem(at: directory)
@@ -488,6 +580,8 @@ final class Recorder: NSObject, ObservableObject {
         isPaused = false
         stopRequested = false
         transitioning = false
+        captureWarning = nil
+        MainThreadWatch.shared.stop()
         if let activity { ProcessInfo.processInfo.endActivity(activity) }
         activity = nil
         stopPreviewIfIdle()
@@ -520,6 +614,7 @@ final class Recorder: NSObject, ObservableObject {
     func addMarker(_ type: String) {
         guard isRecording else { return }
         markers.append(Marker(type: type, time: currentElapsed))
+        saveCheckpoint()
         showFlash(type == "cut_prev" ? tr("סומן: המשפט האחרון יימחק", "Marked: last sentence will be cut")
                                      : tr("סימנייה נוספה", "Bookmark added"))
     }
@@ -540,15 +635,24 @@ final class Recorder: NSObject, ObservableObject {
     private func tick() {
         // The clock shows whole seconds: publishing it five times a second re-rendered every window for nothing.
         let now = currentElapsed
+#if SOAK
+        if SoakFaults.oldBehaviour { elapsed = now }
+#endif
         if Int(now) != Int(elapsed) { elapsed = now }
         if let lastMicBuffer, DispatchTime.now().uptimeNanoseconds - lastMicBuffer > 600_000_000 {
             isCapturingMicAudio = false
             self.lastMicBuffer = nil
             mic?.resetLevel()
         }
-        if prompterRunning && showPrompter { prompterOffset += CGFloat(prompterSpeed) * 4 }
+        if prompterRunning && showPrompter { prompterScroll.offset += CGFloat(prompterSpeed) * 4 }
         tickCount += 1
         if tickCount % 25 == 0, !isPaused { checkDiskSpace() }
+        if tickCount % 50 == 0, !isPaused { saveCheckpoint() }
+        // Every track waits for the first frame of the main source. If it never comes, nothing is being recorded.
+        if !isPaused, !transitioning, let timeline, timeline.duration == nil,
+           DispatchTime.now().uptimeNanoseconds - segmentOpenedAt > 8_000_000_000 {
+            handleCaptureFailure(captureError(tr("לא מגיעה תמונה להקלטה", "No picture is arriving to record")))
+        }
     }
 
     /// A full disk corrupts the movie being written (its index is written last), so stop and save while there is room.
@@ -643,7 +747,11 @@ final class Recorder: NSObject, ObservableObject {
         self.timeline = timeline
 
         do {
+#if SOAK
+            let filter: SCContentFilter? = nil
+#else
             let filter = sources.capturesScreen ? try await screenFilter(for: sources) : nil
+#endif
             if sources.hasMic {
                 microphone = try await startMicrophone(deviceID: sources.micID, url: micURL, timeline: timeline)
             }
@@ -651,6 +759,11 @@ final class Recorder: NSObject, ObservableObject {
                 try await cameraPipeline.startRecording(to: cameraURL, timeline: timeline)
                 cameraRecording = true
             }
+#if SOAK
+            let fake = try SoakScreenSegment(url: screenURL, timeline: timeline) { [weak self] in self?.handleCaptureFailure($0) }
+            screen = fake
+            try await fake.start()
+#endif
             if let filter {
                 let screen = try ScreenCaptureSegment(filter: filter, url: screenURL, systemAudio: sources.systemAudio,
                                                       timeline: timeline) { [weak self] error in
@@ -667,11 +780,37 @@ final class Recorder: NSObject, ObservableObject {
                 }
             }
             segIndex = index
+            segmentOpenedAt = DispatchTime.now().uptimeNanoseconds
+            armEmergencyStop(timeline)
         } catch {
             _ = await closeSegment(countDuration: false)
             for url in [screenURL, cameraURL, micURL] { try? FileManager.default.removeItem(at: url) }
             throw error
         }
+    }
+
+    /// Lets a quit request close the files even when this (main) thread no longer answers.
+    private func armEmergencyStop(_ timeline: CaptureTimeline) {
+        let screen = Unchecked(value: screen)
+        let microphone = microphone
+        let closeCamera = cameraRecording ? cameraPipeline.closeRecording : nil
+        let micQueue = micQueue
+        EmergencyStop.shared.arm {
+            timeline.close()
+            async let screenDone = finishing("screen", within: 20) { await screen.value?.finish() }
+            async let cameraDone = finishing("camera", within: 20) { await closeCamera?() ?? nil }
+            async let micDone = finishing("microphone", within: 10) {
+                await withCheckedContinuation { continuation in
+                    micQueue.async { continuation.resume(returning: microphone?.finishRecording()) }
+                }
+            }
+            _ = await (screenDone, cameraDone, micDone)
+        }
+    }
+
+    private func saveCheckpoint() {
+        guard isRecording, let sessionDir else { return }
+        RecordingCheckpoint.save(metadata(), in: sessionDir)
     }
 
     private func startMicrophone(deviceID: String, url: URL,
@@ -686,6 +825,8 @@ final class Recorder: NSObject, ObservableObject {
                         if !self.isCapturingMicAudio { self.isCapturingMicAudio = true }
                         self.mic?.pushExternalLevel(db: db)
                     }
+                    capture.onStall = { [weak self] stalled in self?.sourceStalled("mic", stalled) }
+                    capture.onFailure = { [weak self] error in self?.handleCaptureFailure(error) }
                     try capture.start()
                     return capture
                 })
@@ -694,6 +835,8 @@ final class Recorder: NSObject, ObservableObject {
     }
 
     private func closeSegment(countDuration: Bool = true) async -> [Error?] {
+        EmergencyStop.shared.disarm()
+        stalledSources = []
         timeline?.close()
         if countDuration { accumulated = currentElapsed }
         self.timeline = nil
@@ -708,7 +851,8 @@ final class Recorder: NSObject, ObservableObject {
         self.screen = nil
         self.microphone = nil
         self.cameraRecording = false
-        async let screenError = screen?.finish()
+        let screenHandle = Unchecked(value: screen)
+        async let screenError = finishing("screen", within: 60) { await screenHandle.value?.finish() }
         async let cameraError = cameraRecording ? cameraPipeline.finishRecording() : nil
         async let micError = finishMicrophone(microphone)
         return await [screenError, cameraError, micError]
@@ -716,8 +860,11 @@ final class Recorder: NSObject, ObservableObject {
 
     private func finishMicrophone(_ microphone: MicrophoneCapture?) async -> Error? {
         guard let microphone else { return nil }
-        return await withCheckedContinuation { continuation in
-            micQueue.async { continuation.resume(returning: microphone.finishRecording()) }
+        let micQueue = micQueue
+        return await finishing("microphone", within: 20) {
+            await withCheckedContinuation { continuation in
+                micQueue.async { continuation.resume(returning: microphone.finishRecording()) }
+            }
         }
     }
 
@@ -760,17 +907,20 @@ final class Recorder: NSObject, ObservableObject {
         }
     }
 
-    private func writeMetadata(to directory: URL) throws {
+    private func metadata() -> SessionMeta {
         let iso = ISO8601DateFormatter()
-        let metadata = SessionMeta(
+        return SessionMeta(
             startedAt: startedAt.map { iso.string(from: $0) }, stoppedAt: iso.string(from: Date()),
-            segments: segIndex, duration: accumulated, markers: markers, sceneChanges: sceneChanges,
+            segments: segIndex, duration: currentElapsed, markers: markers, sceneChanges: sceneChanges,
             backgroundAppliedLive: liveBackground.mode != .none, initialLayout: initialPreset.layout,
             initialTheme: initialPreset.stageTheme, initialCamShape: initialPreset.camShape
         )
+    }
+
+    private func writeMetadata(to directory: URL) throws {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try encoder.encode(metadata).write(to: directory.appendingPathComponent("session.json"), options: .atomic)
+        try encoder.encode(metadata()).write(to: directory.appendingPathComponent("session.json"), options: .atomic)
     }
 }
 
@@ -904,7 +1054,8 @@ final class CaptureMovieWriter {
     }
 
     deinit {
-        if writer.status == .writing { writer.cancelWriting() }
+        // cancelWriting deletes the file, so it is only for a movie that never received a frame.
+        if writer.status == .writing, lastVideoPTS == nil { writer.cancelWriting() }
     }
 
     func appendVideo(at pts: CMTime, origin: CMTime, duration: CMTime = CMTime(value: 1, timescale: 30),
@@ -972,11 +1123,13 @@ final class CaptureMovieWriter {
                     writer.endSession(atSourceTime: end)
                 }
                 guard writer.status == .writing else { throw writer.error ?? captureError("Movie writer stopped") }
+            } catch {
+                // Report it, but still close the movie: cancelling would delete hours of good footage.
+                finishError = error
+            }
+            if writer.status == .writing {
                 video.markAsFinished()
                 audio?.markAsFinished()
-            } catch {
-                finishError = error
-                writer.cancelWriting()
             }
         }
         lastFrame = nil
@@ -1006,23 +1159,29 @@ final class CaptureMovieWriter {
     }
 
     func finish() async -> Error? {
-        if let finishError {
+        // A file that received frames is never deleted here, whatever went wrong: it is written in fragments, so
+        // everything up to the last few seconds plays even when the movie could not be closed properly.
+        guard lastVideoPTS != nil else {
             try? FileManager.default.removeItem(at: writer.outputURL)
-            return finishError
+            return finishError ?? writer.error ?? captureError("Movie writer stopped")
         }
         // finishWriting on a writer that is not writing raises an Objective-C exception.
         guard writer.status == .writing else {
-            try? FileManager.default.removeItem(at: writer.outputURL)
-            return writer.error ?? captureError("Movie writer stopped")
+            return finishError ?? writer.error ?? captureError("Movie writer stopped")
         }
         await writer.finishWriting()
-        if writer.status == .completed { return nil }
-        try? FileManager.default.removeItem(at: writer.outputURL)
+        if writer.status == .completed { return finishError }
         return writer.error ?? captureError("Could not finish writing the movie")
     }
 }
 
-private final class ScreenCaptureSegment: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
+protocol ScreenSegment: AnyObject {
+    func start() async throws
+    func finish() async -> Error?
+    func abandon()
+}
+
+private final class ScreenCaptureSegment: NSObject, ScreenSegment, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
     private let queue = DispatchQueue(label: "studiorec.screen.capture", qos: .userInitiated)
     private let timeline: CaptureTimeline
     private let movie: CaptureMovieWriter
@@ -1255,10 +1414,30 @@ final class AppLifecycle: NSObject, NSApplicationDelegate {
         // `kill <pid>` / launchd stop requests go through the normal quit path so a recording is saved first.
         for sig in [SIGTERM, SIGHUP] {
             signal(sig, SIG_IGN)
-            let source = DispatchSource.makeSignalSource(signal: sig, queue: .main)
-            source.setEventHandler { NSApp.terminate(nil) }
+            // Not on the main queue: a frozen window must not be able to ignore a quit request.
+            let source = DispatchSource.makeSignalSource(signal: sig, queue: .global(qos: .userInitiated))
+            source.setEventHandler { Self.quitFromAnyState() }
             source.resume()
             signalSources.append(source)
+        }
+    }
+
+    /// The normal quit, or, when the main thread does not answer for five seconds, closing the files without it.
+    nonisolated private static func quitFromAnyState() {
+        let answered = OnceFlag()
+        DispatchQueue.main.async {
+            guard answered.claim() else { return }
+            MainActor.assumeIsolated { NSApp.terminate(nil) }
+        }
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 5) {
+            guard answered.claim() else { return }
+            Task.detached {
+                SafetyLog.write("frozen while quitting: closing the recording without the main thread")
+                await EmergencyStop.shared.run()
+                SafetyLog.write("recording closed")
+                SafetyLog.flush()
+                exit(0)
+            }
         }
     }
 
@@ -1273,9 +1452,9 @@ final class AppLifecycle: NSObject, NSApplicationDelegate {
         if !terminating {
             terminating = true
             // Never let a stuck writer keep the app from quitting.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 30) {
+            // The files stay playable: they are written in fragments.
+            DispatchQueue.global().asyncAfter(deadline: .now() + 75) {
                 NSLog("StudioRec: finalisation timed out, quitting anyway")
-                Self.engine?.shutdown()
                 exit(0)
             }
             Task {

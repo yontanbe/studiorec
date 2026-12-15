@@ -1,6 +1,7 @@
 """Unit tests for the pure (no ffmpeg, no network) parts of the engine."""
 import json
 import os
+import re
 import sys
 import unittest
 from pathlib import Path
@@ -216,6 +217,66 @@ class AiHelpers(unittest.TestCase):
         (animation,) = e.load_edit(d)["animations"]   # the zoom with a non-numeric focus is dropped
         self.assertEqual((animation["position"], animation["accent"]), ("bl", "#FF3B30"))
         self.assertTrue(all(isinstance(animation[k], (int, float)) for k in ("start", "duration", "zoom_x", "zoom_y")))
+
+    def test_ai_json_survives_a_malformed_answer(self):
+        early_close = '{"clips":[{"start":1}],"cuts":[],"ai_summary":"x"},{"type":"chapter"}]}'
+        self.assertEqual(e.parse_ai_json(early_close, "clips")["ai_summary"], "x")
+        self.assertEqual(e.parse_ai_json('Here it is:\n```json\n{"clips":[]}\n```', "clips"), {"clips": []})
+        self.assertIsNone(e.parse_ai_json("sorry", "clips"))
+        self.assertIsNone(e.parse_ai_json('{"other":[]}', "clips"))
+        replies = iter(["nonsense", '{"clips":[]}'])
+        with unittest.mock.patch.object(e, "run_ai_prompt", lambda *a: next(replies)):
+            self.assertEqual(e.ai_json("claude", "p", "clips"), {"clips": []})
+        with unittest.mock.patch.object(e, "run_ai_prompt", lambda *a: "nonsense"):
+            self.assertRaises(e.EngineError, e.ai_json, "claude", "p", "clips")
+        flaky = iter([e.EngineError("overloaded"), '{"clips":[]}'])
+
+        def ask(*_):
+            value = next(flaky)
+            if isinstance(value, Exception) or isinstance(value, SystemExit):
+                raise value
+            return value
+
+        with unittest.mock.patch.object(e, "run_ai_prompt", ask), unittest.mock.patch.object(e, "RETRY_PAUSE", 0):
+            self.assertEqual(e.ai_json("claude", "p", "clips"), {"clips": []})
+
+    def test_a_stage_is_tried_again_but_not_after_stop(self):
+        calls = []
+
+        def fails_once():
+            calls.append(1)
+            if len(calls) == 1:
+                raise e.EngineError("encoder busy")
+            return "done"
+
+        with unittest.mock.patch.object(e, "RETRY_PAUSE", 0):
+            self.assertEqual(e.with_retry("x", fails_once), "done")
+            calls.clear()
+            e.CANCELLED.set()
+            try:
+                self.assertRaises(e.EngineError, e.with_retry, "x", fails_once)
+            finally:
+                e.CANCELLED.clear()
+        self.assertEqual(len(calls), 1)
+
+    def test_one_failed_part_does_not_lose_a_long_recording(self):
+        segs = [{"start": i, "end": i + 1, "text": f"t{i}"} for i in range(700)]
+
+        def answer(provider, prompt, key):
+            if "Synthesize" in prompt or '"text":"t150"' in prompt:
+                raise e.EngineError("bad answer")
+            first = int(re.search(r'"text":"t(\d+)"', prompt).group(1))
+            return {"clips": [{"kind": "social", "start": first, "end": first + 30}],
+                    "cuts": [{"start": first, "end": first + 1}], "chapters": [], "ai_summary": f"from {first}"}
+
+        with unittest.mock.patch.object(e, "ai_json", answer):
+            data = e.director_analysis(segs, "claude", "en", False, "")
+        starts = [c["start"] for c in data["cuts"]]
+        self.assertEqual(starts, sorted(starts))
+        self.assertEqual(len(starts), len(e.chunk_segments(segs)) - 1)
+        self.assertEqual(len(data["clips"]), len(starts))
+        with unittest.mock.patch.object(e, "ai_json", side_effect=e.EngineError("offline")):
+            self.assertRaises(e.EngineError, e.director_analysis, segs, "claude", "en", False, "")
 
     def test_chunking_keeps_overlap_and_budget(self):
         segs = [{"start": i, "end": i + 1, "text": f"segment {i}"} for i in range(250)]

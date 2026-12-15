@@ -75,7 +75,7 @@ from pathlib import Path
 name = Path(sys.argv[0]).name
 args = sys.argv[1:]
 if name == "claude":
-    assert args == ["-p","--output-format","text","--tools",""]
+    assert args[:5] == ["-p","--output-format","text","--tools",""] and "sonnet" in args
 elif name == "codex":
     assert args[:-2] == ["exec","--skip-git-repo-check","--sandbox","read-only","--ephemeral","-o"] and args[-1] == "-"
 elif name == "agy":
@@ -91,7 +91,7 @@ if '"clips"' in prompt:
                        {"kind":"story","start":.8,"end":1.8,"score":97,"title":"Story בעברית"},
                        {"kind":"story","start":9,"end":7}]}
     if director:
-        result.update(cuts=[dict(start=-1,end=1.3,reason="טייק חוזר")],
+        result.update(cuts=[dict(start=-1,end=.7,reason="טייק חוזר")],
                       chapters=[dict(start=0,title="פתיחה")],ai_summary="סיכום. עוד משפט.",
                       animations=[dict(type="chapter",start=0,duration=12,title="פתיחה")])
 elif '"animations"' in prompt:
@@ -119,8 +119,9 @@ import json, subprocess, sys
 from pathlib import Path
 p = Path(sys.argv[1]) / "edit.json"
 e = json.loads(p.read_text())
-assert {c.get("source") for c in e["cuts"]} == {"claude","voice","marker","ai-auto"}
-assert len(e["animations"]) == 5 and e["animations"][0]["id"] == "manual"
+assert {"claude","voice","marker"} <= {c.get("source") for c in e["cuts"]}, e["cuts"]
+assert len(e["animations"]) == 4, e["animations"]   # AI zooms are ignored on purpose
+assert e["animations"][0]["id"] == "manual"
 assert all(a["source"] == "ai" and a["id"] for a in e["animations"][1:])
 info = json.loads(subprocess.check_output([sys.argv[3],"-v","error","-show_streams","-of","json",p.parent/"mic_clean.wav"]))["streams"][0]
 assert (info["codec_name"], info["sample_rate"], info["bits_per_sample"]) == ("pcm_s24le","48000",24)

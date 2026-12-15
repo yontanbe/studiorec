@@ -46,6 +46,7 @@ extension Library {
     fileprivate func adoptInterrupted(_ loaded: [RecSession]) {
         if let recorder = AppLifecycle.recorder, recorder.isRecording || recorder.transitioning { return }
         for session in loaded where !session.has("session.json") && session.needsPrepare {
+            RecordingCheckpoint.promote(in: session.url)
             ProjectStore.shared.assignNewSession(session.url)
         }
     }
