@@ -26,7 +26,7 @@ RESULTS = {}
 CLIP = {"id": "social_1", "kind": "social", "start": 0.5, "end": 7.5, "title": "כותרת", "hook": "מה למדנו? 🚀",
         "reason": "r", "layout": "podcast", "caption_style": "graffiti", "score": 90, "output_file": None}
 BASE = dict(captions=False, enhance=False, remove_silence=False, cuts=[], trim_start=0.0, trim_end=None,
-            include_system_audio=False, sfx_enabled=False)
+            include_system_audio=False, sfx_enabled=False, music_bed=False)
 
 
 def render(session, **changes):
