@@ -110,6 +110,17 @@ def rtl(line):
     return False
 
 
+def reads_rtl(line):
+    """Whether a caption reads right to left. Judged by its words, not by the first letter: a Hebrew sentence that
+    opens with a product name ("Tailscale נותן...") is still a Hebrew sentence."""
+    right = left = 0
+    for word in line.split():
+        first = next((d for d in map(unicodedata.bidirectional, word) if d in ("R", "AL", "L")), None)
+        right += first in ("R", "AL")
+        left += first == "L"
+    return right > 0 and right * 2 >= left
+
+
 _BRACKETS = {"(": ")", "[": "]", "{": "}"}
 _CLOSERS = {v: k for k, v in _BRACKETS.items()}
 _MIRROR = str.maketrans("()[]{}<>\u00ab\u00bb", ")(][}{><\u00bb\u00ab")
@@ -238,7 +249,7 @@ def ass_embed(line):
     libass/fribidi builds without UBA 6.3 bracket pairing misplace `(word)` inside Hebrew text,
     so left-to-right runs are fixed explicitly using the levels resolved above.
     """
-    if not rtl(line):
+    if not reads_rtl(line):
         return "\u202a" + line + "\u202c"
     levels, _ = bidi_levels(line, base=1)
     out, i, n = [], 0, len(line)

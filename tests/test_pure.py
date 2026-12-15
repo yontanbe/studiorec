@@ -240,6 +240,20 @@ class AiHelpers(unittest.TestCase):
         with unittest.mock.patch.object(e, "run_ai_prompt", ask), unittest.mock.patch.object(e, "RETRY_PAUSE", 0):
             self.assertEqual(e.ai_json("claude", "p", "clips"), {"clips": []})
 
+    def test_hebrew_line_opening_with_a_latin_name_reads_right_to_left(self):
+        from overlay_renderer import ass_embed, reads_rtl
+        for line, want in (("Tailscale נותן לכם שליטה", True), ("n8n שלי", True), ("שלום T3 Code", True),
+                           ("Use the word שלום here", False), ("Hello world", False), ("2026", False), ("", False)):
+            self.assertEqual(reads_rtl(line), want, line)
+            self.assertEqual(ass_embed(line)[0] == "\u202b", want, line)
+
+    def test_sentences_stamped_with_one_instant_share_the_time(self):
+        segs = [dict(start=0, end=4, text="before"), dict(start=4, end=4, text="aaaa"), dict(start=4, end=4, text="bbbb"),
+                dict(start=4, end=10, text="cccc"), dict(start=10.5, end=12, text="after")]
+        out = e.spread_collapsed(segs)
+        self.assertEqual([(s["start"], s["end"]) for s in out], [(0, 4), (4, 6), (6, 8), (8, 10), (10.5, 12)])
+        self.assertEqual(e.spread_collapsed(out), out)
+
     def test_a_stage_is_tried_again_but_not_after_stop(self):
         calls = []
 

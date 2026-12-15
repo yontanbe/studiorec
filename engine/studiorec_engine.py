@@ -268,6 +268,29 @@ def load_segments(s: Path):
             continue
         start = max(0.0, start)
         segments.append(dict(sg, start=start, end=max(start, end), text=text))
+    return spread_collapsed(segments)
+
+
+def spread_collapsed(segments, instant=0.25):
+    """Whisper sometimes gives several sentences the same instant and the last of them all the time they took:
+    they would never be seen, and the last would stay on screen. Share the time out by length of text."""
+    segments = [dict(sg) for sg in segments]
+    first = 0
+    while first < len(segments):
+        last = first
+        while (last + 1 < len(segments) and segments[last]["end"] - segments[last]["start"] < instant
+               and abs(segments[last + 1]["start"] - segments[last]["end"]) < instant):
+            last += 1
+        begin, end = segments[first]["start"], segments[last]["end"]
+        group = segments[first:last + 1]
+        if len(group) > 1 and end - begin >= instant * len(group):
+            total, at = sum(max(1, len(sg["text"])) for sg in group), begin
+            for sg in group:
+                length = (end - begin) * max(1, len(sg["text"])) / total
+                sg["start"], sg["end"] = at, at + length
+                at += length
+            group[-1]["end"] = end
+        first = last + 1
     return segments
 
 
