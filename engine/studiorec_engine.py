@@ -795,8 +795,9 @@ def director_analysis(segments, provider, lang, clips_only, instruction):
         schema += (',"cuts":[{"start":0,"end":0,"reason":"brief explanation"}],'
                    '"chapters":[{"start":0,"title":"topic"}],"ai_summary":"2-3 sentences",'
                    '"animations":[{"type":"chapter","start":0,"duration":3,"title":"short title"}]')
-        direction += (" Identify stumbles, false starts, repeated takes (keep the last complete take), filler "
-                      "chatter and dead-end tangents. Mark chapters and suggest tasteful lower_third, chapter, "
+        direction += (" Cuts: be VERY conservative. Mark ONLY stumbles, stutters, false starts and repeated "
+                      "takes (keep the last complete take). Never cut content, explanations or tangents; when "
+                      "unsure leave the cuts list empty. Mark chapters and suggest tasteful lower_third, chapter, "
                       "callout, and smart zoom-in/out animations (type='zoom', zoom_scale 1.24-1.35, 3-6s) "
                       "especially during software/tool demos, UI clicks, settings, or key slide details. "
                       "Summarize the whole supplied material.")
@@ -925,6 +926,12 @@ def ai_director(s, edit, instruction, provider, clips_only=False):
                 cuts[start, end] = dict(start=start, end=end, source="ai-director",
                                         reason=short_text(item.get("reason"), "עריכה" if he else "Editorial cut"),
                                         accepted=previous.get((start, end), {}).get("accepted", True))
+        budget = AUTO_CUT_MAX_FRACTION * dur   # same safety cap as the automatic clean-up
+        for key in sorted(cuts, key=lambda k: k[1] - k[0]):
+            if key[1] - key[0] <= budget:
+                budget -= key[1] - key[0]
+            else:
+                del cuts[key]
         other = [c for c in latest["cuts"] if c.get("source") != "ai-director"]
         latest["cuts"] = sorted([*other, *cuts.values()], key=lambda c: c["start"])
         chapters = {}
@@ -1711,6 +1718,11 @@ def run_command(a, s: Path):
         export_audio(s, edit, a.title.strip()[:200] or None, a.mono)
     if a.cmd in ("render_clips", "director_all"):
         render_clips(s, edit, a.clip_id if a.cmd == "render_clips" else None)
+    if a.cmd == "director_all":
+        try:   # the full package also includes the podcast audio (mp3)
+            export_audio(s, edit, None, False)
+        except (EngineError, SystemExit) as exc:
+            log(f"WARNING: podcast audio was not exported ({exc})")
 
 
 if __name__ == "__main__":

@@ -217,6 +217,15 @@ final class AIAuthManager: ObservableObject {
 
     nonisolated private static func checkProvider(_ provider: AIProviderKind) -> ProviderStatus {
         guard let bin = findBinary(for: provider) else {
+            if provider == .antigravity, FileManager.default.fileExists(atPath: "/Applications/Antigravity.app") {
+                return ProviderStatus(
+                    installed: false,
+                    authenticated: false,
+                    detail: tr("אפליקציית Antigravity מותקנת, אבל כלי שורת הפקודה agy חסר. התקן אותו והתחבר: agy login",
+                               "The Antigravity app is installed but its agy command-line tool is missing. Install it, then run: agy login"),
+                    binaryPath: nil
+                )
+            }
             return ProviderStatus(
                 installed: false,
                 authenticated: false,

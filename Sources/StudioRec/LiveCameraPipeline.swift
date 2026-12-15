@@ -270,7 +270,7 @@ private final class CameraCapture: NSObject, AVCaptureVideoDataOutputSampleBuffe
         autoreleasepool {
             guard output === activeOutput, let pixels = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
             let now = DispatchTime.now().uptimeNanoseconds
-            let shouldPreview = now - lastPreviewTime >= 33_000_000 && previewSlot.wait(timeout: .now()) == .success
+            let shouldPreview = now - lastPreviewTime >= 20_000_000 && previewSlot.wait(timeout: .now()) == .success
             let pts = hostTime(of: sampleBuffer, from: session?.synchronizationClock)
             let origin = timeline?.origin(for: .camera, at: pts)
             let width = CVPixelBufferGetWidth(pixels)
@@ -309,7 +309,10 @@ private final class CameraCapture: NSObject, AVCaptureVideoDataOutputSampleBuffe
             }
             if shouldPreview {
                 lastPreviewTime = now
-                let image = compositor.context.createCGImage(previewFrame, from: frame.extent)
+                // The on-screen preview is small: render it at ≤540p so the main thread and GPU keep up with 30 fps.
+                let scale = min(1, 540 / frame.extent.height)
+                let small = previewFrame.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+                let image = compositor.context.createCGImage(small, from: small.extent.intersection(CGRect(x: 0, y: 0, width: frame.extent.width * scale, height: frame.extent.height * scale)))
                 let generation = generation
                 DispatchQueue.main.async { [onPreview, previewSlot] in
                     if let image { onPreview?(image, generation) }
