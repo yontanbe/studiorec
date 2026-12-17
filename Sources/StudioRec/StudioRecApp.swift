@@ -147,6 +147,8 @@ struct ContentView: View {
     @EnvironmentObject var aiAuth: AIAuthManager
     @AppStorage(L.key) private var uiLang = "he"
     @State private var selection: String? = "record"
+    /// The last finished recording this window has already switched to.
+    @State private var openedRecording: String?
     @State private var showAIAuth = false
     @FocusState private var sidebarFocused: Bool
 
@@ -350,7 +352,9 @@ struct ContentView: View {
                 .ignoresSafeArea(.container, edges: .top)
 
             Group {
-            if recorder.isRecording, !keepsRecordScreen {
+            // Until the new recording is selected, keep the light screen: otherwise the whole record screen is laid
+            // out between Stop and the editor, only to be thrown away.
+            if recorder.isRecording || recorder.lastSessionURL?.path != openedRecording, !keepsRecordScreen {
                 RecordingInProgressView()
             } else if let sel = selection, sel != "record", let s = library.sessions.first(where: { $0.id == sel }) {
                 // .id כולל את השפה: מסכי הפירוט אינם צופים ב-uiLang בעצמם, ולכן נבנים מחדש בהחלפה.
@@ -363,10 +367,14 @@ struct ContentView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .ignoresSafeArea(.container, edges: .top)
         }
-        .onAppear { library.reload() }
+        .onAppear {
+            library.reload()
+            openedRecording = recorder.lastSessionURL?.path
+        }
         .onChange(of: recorder.lastSessionURL) { _, url in
             library.reload()
             if let url { selection = url.path }
+            openedRecording = url?.path
         }
         .onChange(of: engine.running) { _, running in
             if !running { library.reload() }

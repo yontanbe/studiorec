@@ -198,6 +198,8 @@ struct EditorView: View {
     @State private var edit = EditState()
     @State private var segments: [Segment] = []
     @State private var loaded = false
+    /// The three panes are laid out one per turn of the run loop: all at once froze the app for a third of a second.
+    @State private var panesShown = 0
     @StateObject private var media = TimelineMedia()
 
     @State private var customPresets: [TemplatePreset] = []
@@ -242,6 +244,13 @@ struct EditorView: View {
         .environment(\.layoutDirection, .leftToRight)
         .background(Theme.canvas)
         .tint(Theme.accent)
+        .task {
+            while panesShown < 3 {
+                try? await Task.sleep(nanoseconds: 30_000_000)
+                if Task.isCancelled { return }
+                panesShown += 1
+            }
+        }
         .task(id: "\(hasCleanAudio)|\(engine.running)") { await media.load(session) }
         .task {
             customPresets = TemplatePreset.loadCustom()
@@ -318,6 +327,12 @@ struct EditorView: View {
     }
 
     private var stagePane: some View {
+        Group { if panesShown >= 1 { stageColumn } else { Color.clear } }
+            .frame(minWidth: 440, maxWidth: .infinity)
+            .background(Theme.canvas)
+    }
+
+    private var stageColumn: some View {
         VStack(spacing: 0) {
             header
             VStack(spacing: Theme.Space.md) {
@@ -342,18 +357,16 @@ struct EditorView: View {
                 .padding(.top, Theme.Space.md)
                 .padding(.bottom, Theme.Space.lg)
         }
-        .frame(minWidth: 440, maxWidth: .infinity)
-        .background(Theme.canvas)
     }
 
     private var transcriptPane: some View {
-        transcriptPanel
+        Group { if panesShown >= 2 { transcriptPanel } else { Color.clear } }
             .frame(minWidth: 210, idealWidth: 330, maxWidth: 440)
             .background(Theme.canvasDeep)
     }
 
     private var inspectorPane: some View {
-        inspector
+        Group { if panesShown >= 3 { inspector } else { Color.clear } }
             .frame(minWidth: 240, idealWidth: 340, maxWidth: 420)
             .background(Theme.canvasDeep)
     }

@@ -344,7 +344,9 @@ final class Recorder: NSObject, ObservableObject {
             self.timer = timer
             updateBubble()
             hud.show(recorder: self, mic: mic)
-            mainWindow()?.miniaturize(nil)
+            // Hidden, not minimized: bringing a window back from the Dock blocks the main thread for half a second,
+            // right after Stop. The Dock icon and the menu bar still open it during a recording.
+            mainWindow()?.orderOut(nil)
             MainThreadWatch.shared.start()
             saveCheckpoint()
             // A capture failure or stop request that arrived while the sources were starting.
@@ -595,7 +597,7 @@ final class Recorder: NSObject, ObservableObject {
             status = tr("נשמר. ההקלטה מחכה בעורך", "Saved. Your recording is in the editor")
         }
         NSApp.activate(ignoringOtherApps: true)
-        mainWindow()?.deminiaturize(nil)
+        showMainWindow()
         if let saved {
             ProjectStore.shared.assignNewSession(saved)
             lastSessionURL = saved
@@ -691,6 +693,10 @@ final class Recorder: NSObject, ObservableObject {
             TemplatePreset.builtIn.first { $0.layout == activeLayout } ?? selectedPreset
         bubble.mic = mic
         bubble.show(pipeline: cameraPipeline, shape: preset.camShape)
+    }
+
+    func showMainWindow() {
+        mainWindow()?.makeKeyAndOrderFront(nil)
     }
 
     private func mainWindow() -> NSWindow? {
@@ -1439,6 +1445,14 @@ final class AppLifecycle: NSObject, NSApplicationDelegate {
                 exit(0)
             }
         }
+    }
+
+    /// The window is hidden during a recording, and the floating panels count as visible windows, so without this a
+    /// click on the Dock icon would do nothing.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        guard let recorder = Self.recorder, recorder.isRecording else { return true }
+        recorder.showMainWindow()
+        return false
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {

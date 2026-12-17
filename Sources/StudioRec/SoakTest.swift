@@ -117,6 +117,9 @@ enum SoakRunner {
         started = true
         Task {
             try? await Task.sleep(nanoseconds: 3_000_000_000)
+            // macOS reopens a window minimized if the last run ended that way; a person records from an open window.
+            for window in NSApp.windows where window.isMiniaturized { window.deminiaturize(nil) }
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
             SafetyLog.write("soak: start")
             await recorder.start()
             guard recorder.isRecording else { SafetyLog.write("soak: FAILED to start: \(recorder.status)"); exit(2) }
@@ -139,6 +142,19 @@ enum SoakRunner {
         }
     }
 
+    /// The longest time the main thread did not answer, in seconds.
+    nonisolated private static func longestFreeze(seconds: Double) -> Double {
+        let end = DispatchTime.now().uptimeNanoseconds + UInt64(seconds * 1e9)
+        var longest: UInt64 = 0
+        while DispatchTime.now().uptimeNanoseconds < end {
+            let asked = DispatchTime.now().uptimeNanoseconds
+            DispatchQueue.main.sync {}
+            longest = max(longest, DispatchTime.now().uptimeNanoseconds - asked)
+            usleep(5000)
+        }
+        return Double(longest) / 1e9
+    }
+
     /// Clicks the real Stop button on the floating panel through the normal event queue and measures the answer.
     private static func clickStop(_ recorder: Recorder) async {
         guard let panel = NSApp.windows.first(where: { $0 is NSPanel && $0.frame.width == 680 }) else {
@@ -159,6 +175,7 @@ enum SoakRunner {
                 NSApp.postEvent(event, atStart: false)
             }
         }
+        let freeze = Task.detached(priority: .userInitiated) { longestFreeze(seconds: 3) }
         var answered: UInt64?
         for _ in 0..<1200 {
             if answered == nil, recorder.transitioning || !recorder.isRecording { answered = DispatchTime.now().uptimeNanoseconds }
@@ -169,6 +186,15 @@ enum SoakRunner {
         if let answered, !recorder.isRecording {
             SafetyLog.write(String(format: "soak: STOPPED, click answered in %.2f s, saved in %.2f s, status: %@",
                                    Double(answered - clicked) / 1e9, Double(now - clicked) / 1e9, recorder.status))
+            let longest = await freeze.value
+            let window = NSApp.windows.first { $0.title == "StudioRec" }
+            if let content = window?.contentView, let rep = content.bitmapImageRepForCachingDisplay(in: content.bounds) {
+                content.cacheDisplay(in: content.bounds, to: rep)
+                try? rep.representation(using: .png, properties: [:])?
+                    .write(to: Recorder.rootDir.appendingPathComponent("editor.png"))
+            }
+            SafetyLog.write(String(format: "soak: longest freeze after Stop %.2f s, window is %@", longest,
+                                   window?.isVisible == true ? "back" : "MISSING"))
         } else {
             SafetyLog.write("soak: FAILED, Stop did not work")
         }
