@@ -28,6 +28,8 @@ final class LiveCameraPipeline: NSObject, ObservableObject {
     func detach(_ view: CameraFrameView) { previewViews.remove(view) }
 
     @Published var isRunning: Bool = false
+    /// The preview was switched off because the app is in the background and nothing is recording.
+    @Published var idlePaused: Bool = false
     @Published var background: BackgroundConfig = BackgroundConfig() {
         didSet {
             let config = background
@@ -45,6 +47,13 @@ final class LiveCameraPipeline: NSObject, ObservableObject {
 
     override init() {
         super.init()
+        // Performance measurements need the background effect without clicking through the UI.
+        if ProcessInfo.processInfo.environment["STUDIOREC_BACKGROUND"] == "blur" {
+            var config = BackgroundConfig()
+            config.mode = .blur
+            background = config
+            worker.background = config
+        }
         worker.onPreview = { [weak self] image, generation in
             guard let self, self.generation == generation else { return }
             self.previewImage = image

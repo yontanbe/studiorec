@@ -15,8 +15,34 @@ final class MicMonitor: NSObject, ObservableObject {
     private var generation = 0
     private var ownedByRecorder = false
 
+    private var idleSuspended = false
+    private var idleDeviceID: String?
+
+    /// App went to the background with nothing recording: release the microphone until it comes back.
+    func suspendForIdle() {
+        guard !idleSuspended else { return }
+        idleSuspended = true
+        let id = ownedByRecorder ? nil : deviceID
+        if !ownedByRecorder { stop() }
+        idleDeviceID = id
+    }
+
+    func resumeFromIdle() {
+        guard idleSuspended else { return }
+        idleSuspended = false
+        if let id = idleDeviceID {
+            idleDeviceID = nil
+            start(deviceID: id)
+        }
+    }
+
     func start(deviceID: String) {
-        guard !ownedByRecorder, self.deviceID != deviceID else { return }
+        guard !ownedByRecorder else { return }
+        if idleSuspended {
+            idleDeviceID = deviceID
+            return
+        }
+        guard self.deviceID != deviceID else { return }
         stop()
         self.deviceID = deviceID
         let generation = generation
@@ -46,6 +72,7 @@ final class MicMonitor: NSObject, ObservableObject {
     func stop() {
         generation += 1
         deviceID = nil
+        idleDeviceID = nil
         running = false
         resetLevel()
         queue.async { [state] in

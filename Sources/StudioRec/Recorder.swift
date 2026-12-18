@@ -228,11 +228,47 @@ final class Recorder: NSObject, ObservableObject {
             stopPreviewIfIdle()
             return
         }
+        if idlePaused {
+            idleResumePreview = true
+            cameraPipeline.idlePaused = true
+            return
+        }
         cameraPipeline.startPreview(deviceID: cameraID)
     }
 
     func stopPreviewIfIdle() {
-        if !isRecording && !transitioning { cameraPipeline.stopPreview() }
+        if !isRecording && !transitioning {
+            idleResumePreview = false
+            cameraPipeline.idlePaused = false
+            cameraPipeline.stopPreview()
+        }
+    }
+
+    // MARK: Idle power saving
+    // With the app in the background and nothing recording, the camera preview and the mic meter are pure cost
+    // (and keep the camera light on). They are released and restored when the app comes back.
+
+    private(set) var idlePaused = false
+    private var idleResumePreview = false
+
+    func pauseIdleCapture() {
+        guard !isRecording, !transitioning, !idlePaused else { return }
+        idlePaused = true
+        NSLog("StudioRec: idle, releasing camera preview and mic meter")
+        idleResumePreview = cameraPipeline.previewWanted
+        cameraPipeline.stopPreview()
+        cameraPipeline.idlePaused = idleResumePreview
+        mic?.suspendForIdle()
+    }
+
+    func resumeIdleCapture() {
+        guard idlePaused else { return }
+        idlePaused = false
+        NSLog("StudioRec: active again, restoring camera preview and mic meter")
+        cameraPipeline.idlePaused = false
+        mic?.resumeFromIdle()
+        if idleResumePreview, !isRecording, !transitioning { startPreviewIfNeeded() }
+        idleResumePreview = false
     }
 
     func applyPreset(_ preset: TemplatePreset) {
@@ -1426,6 +1462,59 @@ final class AppLifecycle: NSObject, NSApplicationDelegate {
             source.resume()
             signalSources.append(source)
         }
+        // Snapshot runs render windows while the app is in the background; they must not lose their preview.
+        // STUDIOREC_NO_IDLE_PAUSE=1 keeps capture running in the background (measurements, soak tests).
+        let env = ProcessInfo.processInfo.environment
+        guard env["STUDIOREC_SNAPSHOT_DIR"] == nil, env["STUDIOREC_NO_IDLE_PAUSE"] == nil,
+              env["SOAK_ROOT"] == nil, env["SOAK_SECONDS"] == nil else { return }
+        let center = NotificationCenter.default
+        for name in [NSApplication.didBecomeActiveNotification, NSApplication.didResignActiveNotification,
+                     NSApplication.didHideNotification, NSApplication.didUnhideNotification,
+                     NSWindow.didChangeOcclusionStateNotification, NSWindow.didMiniaturizeNotification,
+                     NSWindow.didDeminiaturizeNotification] {
+            center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.evaluateIdle() }
+            }
+        }
+        // An app that is opened without coming to the front never receives a "resigned active" notification.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+            MainActor.assumeIsolated { self?.evaluateIdle() }
+        }
+    }
+
+    private var idleTimer: DispatchWorkItem?
+    private static let inactiveGraceSeconds = 60.0
+
+    /// Frontmost: capture runs. Not visible at all: released at once. Visible behind another app: released after
+    /// a grace period, so glancing at another window does not blank the preview.
+    private func evaluateIdle() {
+        guard let recorder = Self.recorder else { return }
+        if NSApp.isActive {
+            idleTimer?.cancel()
+            idleTimer = nil
+            recorder.resumeIdleCapture()
+            return
+        }
+        let visible = !NSApp.isHidden && NSApp.windows.contains {
+            $0.styleMask.contains(.titled) && $0.isVisible && !$0.isMiniaturized && $0.occlusionState.contains(.visible)
+        }
+        guard visible else {
+            idleTimer?.cancel()
+            idleTimer = nil
+            recorder.pauseIdleCapture()
+            return
+        }
+        // Occlusion notifications keep arriving while the window is partly covered: an armed timer must not be
+        // pushed back by them, or the grace period never ends.
+        guard idleTimer == nil else { return }
+        let item = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                self?.idleTimer = nil
+                if !NSApp.isActive { Self.recorder?.pauseIdleCapture() }
+            }
+        }
+        idleTimer = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.inactiveGraceSeconds, execute: item)
     }
 
     /// The normal quit, or, when the main thread does not answer for five seconds, closing the files without it.

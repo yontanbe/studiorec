@@ -181,7 +181,7 @@ struct DisplayPickerView: View {
             recorder.refreshDisplayInfos()
             // One-shot, then a slow refresh while visible and idle.
             while !Task.isCancelled {
-                if !recorder.isRecording { await thumbs.refresh() }
+                if !recorder.isRecording, NSApp.isActive { await thumbs.refresh() }
                 try? await Task.sleep(nanoseconds: 5_000_000_000)
             }
         }

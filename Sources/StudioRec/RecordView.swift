@@ -102,6 +102,8 @@ struct RecordView: View {
         }
         .onDisappear {
             recorder.stopPreviewIfIdle()
+            // The mic meter only exists on this screen; the editor must not keep the microphone open.
+            if !recorder.isRecording && !recorder.transitioning { recorder.mic?.stop() }
         }
         .sheet(isPresented: $showAIAuth) {
             AIAuthSheet()
@@ -829,6 +831,13 @@ private struct LiveCameraPreviewView: View {
                     CameraFrames(pipeline: pipeline)
                         .frame(width: geo.size.width, height: geo.size.height)
                         .clipped()
+                } else if pipeline.idlePaused {
+                    VStack(spacing: 8) {
+                        Image(systemName: "moon.zzz.fill").font(.title3).foregroundStyle(.secondary)
+                        Text(tr("המצלמה מושהית כדי לחסוך משאבים", "Camera paused to save resources"))
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
                 } else {
                     VStack(spacing: 8) {
                         ProgressView().controlSize(.small)
